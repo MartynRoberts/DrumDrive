@@ -1,0 +1,551 @@
+#include "core.hpp"
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+#include <RtMidi.h>
+#include "imgui.h"
+#include "imgui_impl_sdl3.h"
+#include "imgui_impl_sdlrenderer3.h"
+#include <chrono>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string_view>
+
+namespace {
+using namespace dd;
+std::filesystem::path fromUtf8(std::string_view path) {
+    return std::filesystem::path(std::u8string(path.begin(),path.end()));
+}
+std::string utf8Path(const std::filesystem::path& path) {
+    const auto value=path.u8string();
+    return {value.begin(),value.end()};
+}
+const char* actions[] = {"Pad 1","Pad 2","Pad 3","Pad 4","Pad 5","Pad 6","Pad 7","Pad 8",
+    "Reset","Panic","Preview / stop","Next section","Next song","Mute selected"};
+const char* presets[] = {"Drive FM","8-bit square","8-bit triangle","64 pulse","64 saw"};
+struct FileChoice { int operation; std::string path; };
+struct Preview { double time; Tone tone; };
+struct App {
+    Settings settings;
+    Sequencer sequencer;
+    Synth synth;
+    Song song;
+    std::string source, status = "Choose a pad or play its assigned key.";
+    std::filesystem::path root;
+    std::vector<std::string> songs;
+    std::vector<Preview> preview;
+    std::size_t previewIndex = 0;
+    Uint64 previewStart = 0;
+    std::array<Uint64,padCount> flash{};
+    std::unique_ptr<RtMidiIn> input;
+    int midiPort = -1, learnKey = -1, learnMidi = -1;
+    std::string midiName;
+    std::mutex mutex;
+    std::deque<std::pair<int,int>> hits;
+    std::deque<FileChoice> files;
+    SDL_AudioStream* audio = nullptr;
+    SDL_AudioDeviceID audioId = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    SDL_Window* window = nullptr;
+    bool mapping = false, help = false, dialogOpen = false;
+
+    static void SDLCALL audioCallback(void* data, SDL_AudioStream* stream, int bytes, int) {
+        auto& engine = static_cast<App*>(data)->synth;
+        std::array<float,256> buffer;
+        for (int remaining=bytes/int(sizeof(float)); remaining>0;) {
+            const auto frames = std::min(remaining,int(buffer.size()));
+            engine.render(buffer.data(),frames);
+            if (!SDL_PutAudioStreamData(stream,buffer.data(),frames*sizeof(float))) break;
+            remaining -= frames;
+        }
+    }
+    void openAudio(SDL_AudioDeviceID id) {
+        const SDL_AudioSpec spec{SDL_AUDIO_F32,1,48000};
+        auto* next = SDL_OpenAudioDeviceStream(id,&spec,audioCallback,this);
+        if (!next) { status=SDL_GetError(); return; }
+        if (audio) SDL_DestroyAudioStream(audio);
+        audio = next;
+        audioId = id;
+        if (!SDL_ResumeAudioStreamDevice(audio)) status = SDL_GetError();
+    }
+    static void midiCallback(double, std::vector<unsigned char>* bytes, void* data) {
+        if (bytes->size()!=3 || !midiHit((*bytes)[0],(*bytes)[1],(*bytes)[2])) return;
+        auto& app=*static_cast<App*>(data);
+        std::scoped_lock lock(app.mutex);
+        if (app.hits.size()<512) app.hits.emplace_back(((*bytes)[0]&15)*128+(*bytes)[1],(*bytes)[2]);
+    }
+    void connect(int port) {
+        if (!input) return;
+        try {
+            input->closePort();
+            midiPort=-1;
+            midiName.clear();
+            if (port >= 0) {
+                auto name = input->getPortName(port);
+                input->openPort(port,"DrumDrive input");
+                midiPort=port;
+                midiName=std::move(name);
+                status="Connected " + midiName;
+            }
+        } catch (const std::exception& e) { status=e.what(); }
+    }
+    void stop() { preview.clear(); previewIndex=0; synth.panic(); }
+    void import(std::string path) {
+        auto next=readMidi(fromUtf8(path));
+        stop();
+        song=std::move(next);
+        source=std::move(path);
+        if (std::find(songs.begin(),songs.end(),source)==songs.end()) songs.push_back(source);
+        sequencer.reset();
+        for (int i=0; i<padCount; ++i) {
+            auto& pad=settings.pads[i];
+            pad.first=pad.last=0;
+            pad.track=i<int(song.size())?i:-1;
+        }
+        status="Loaded "+std::to_string(song.size())+" track/channel groups.";
+    }
+    void demo() {
+        import(utf8Path(root/"assets"/"night-circuit.mid"));
+        const auto second=utf8Path(root/"assets"/"blue-shift.mid");
+        if (std::find(songs.begin(),songs.end(),second)==songs.end()) songs.push_back(second);
+        settings.pads[0].voice=0;
+        settings.pads[1].voice=2;
+        settings.pads[2].voice=3;
+        for (int i=0;i<3;++i) settings.pads[i].drum=i+1;
+        for (int i=3;i<padCount;++i) settings.pads[i].drum=(i-3)%3+1;
+    }
+    Tone tone(const Pad& pad,const Note& note) {
+        return {pad.voice,std::clamp(note.pitch+pad.transpose,0,127),pad.gain*note.velocity/127,
+            float(std::clamp(note.duration*pad.duration,0.01,120.0)),pad.attack,pad.decay,pad.sustain,pad.release};
+    }
+    void playPreview(int group) {
+        const bool active=previewIndex<preview.size();
+        stop();
+        if (active && group<0) return;
+        for (int i=0;i<int(song.size());++i) {
+            if (group>=0 && i!=group) continue;
+            Pad preset;
+            preset.voice=song[i].channel%5;
+            for (const auto& step : song[i].steps) for (const auto& note : step.notes) {
+                auto sound=tone(preset,note);
+                if (song[i].channel==9) sound={note.pitch<37?5:note.pitch<42?6:7,60,sound.gain,0.16f,0.002f,0.09f,0.4f,0.04f};
+                preview.push_back({note.start,sound});
+            }
+        }
+        std::stable_sort(preview.begin(),preview.end(),[](const auto& a,const auto& b){return a.time<b.time;});
+        previewStart=SDL_GetTicks();
+    }
+    void action(int index,int velocity) {
+        if (index<0) return;
+        if (index<padCount) {
+            flash[index]=SDL_GetTicks();
+            const auto& pad=settings.pads[index];
+            if (pad.drum && !pad.mute)
+                synth.play({pad.drum+4,60,pad.gain*velocity/127,0.24f,0.002f,0.08f,0.65f,0.05f});
+            sequencer.advance(index,song,settings,[&](const Pad& current,const Note& note){
+                auto sound=tone(current,note);
+                sound.gain*=velocity/127.f;
+                synth.play(sound);
+            });
+            return;
+        }
+        auto& pad=settings.pads[settings.selected];
+        switch (index) {
+            case 8: sequencer.reset(); break;
+            case 9: stop(); break;
+            case 10: playPreview(-1); break;
+            case 11:
+                if (pad.track>=0 && pad.track<int(song.size())) {
+                    const auto size=int(song[pad.track].steps.size());
+                    pad.first=pad.last==0 || pad.last>=size ? 0 : pad.last;
+                    pad.last=std::min(size,pad.first+8);
+                    sequencer.reset();
+                }
+                break;
+            case 12:
+                if (!songs.empty()) {
+                    auto it=std::find(songs.begin(),songs.end(),source);
+                    const auto next=it==songs.end() || ++it==songs.end()?songs.front():*it;
+                    import(next);
+                }
+                break;
+            case 13: pad.mute=!pad.mute; break;
+        }
+    }
+    void dispatch(std::array<int,actionCount>& bindings,int& learn,int value,int velocity) {
+        const auto assigned=boundAction(bindings,value);
+        if (learn>=0) {
+            if (assigned>=0 && assigned!=learn) status=std::string("Already assigned to ")+actions[assigned]+". Clear it or choose another.";
+            else {
+                bindings[learn]=value;
+                status=std::string("Assigned ")+actions[learn];
+                learn=-1;
+            }
+        } else action(assigned,velocity);
+    }
+    static void SDLCALL fileCallback(void* data,const char* const* paths,int) {
+        std::unique_ptr<std::pair<App*,int>> context(static_cast<std::pair<App*,int>*>(data));
+        auto& app=*context->first;
+        std::scoped_lock lock(app.mutex);
+        app.files.push_back({context->second,paths && paths[0]?paths[0]:""});
+    }
+    void dialog(int op) {
+        if (dialogOpen) return;
+        dialogOpen=true;
+        static const SDL_DialogFileFilter midiFilter{"MIDI files","mid;midi"};
+        static const SDL_DialogFileFilter sessionFilter{"DrumDrive sessions","ddsong"};
+        static const SDL_DialogFileFilter profileFilter{"Mapping profiles","ddmap"};
+        const auto* filter=op==0?&midiFilter:op<=2?&sessionFilter:&profileFilter;
+        auto* context=new std::pair{this,op};
+        if (op==2 || op==4) SDL_ShowSaveFileDialog(fileCallback,context,window,filter,1,nullptr);
+        else SDL_ShowOpenFileDialog(fileCallback,context,window,filter,1,nullptr,false);
+    }
+    void file(const FileChoice& choice) {
+        if (choice.path.empty()) return;
+        auto path=fromUtf8(choice.path);
+        switch (choice.operation) {
+            case 0: import(choice.path); break;
+            case 1: {
+                auto next=settings;
+                std::string fileName;
+                load(path,next,fileName,false);
+                if (fileName.empty()) {
+                    stop();
+                    song.clear();
+                    source.clear();
+                } else {
+                    auto midiPath=fromUtf8(fileName);
+                    if (midiPath.is_relative()) midiPath=path.parent_path()/midiPath;
+                    const auto utf8=midiPath.u8string();
+                    import(std::string(utf8.begin(),utf8.end()));
+                    for (const auto& pad : next.pads) if (pad.track>=int(song.size())) {
+                        status="Some saved tracks are missing from this MIDI file.";
+                        break;
+                    }
+                }
+                settings=next;
+                sequencer.reset();
+                break;
+            }
+            case 2: {
+                if (path.extension().empty()) path.replace_extension(".ddsong");
+                save(path,settings,source,false);
+                status="Session saved.";
+                break;
+            }
+            case 3: load(path,settings,source,true); status="Mappings loaded."; break;
+            case 4:
+                if (path.extension().empty()) path.replace_extension(".ddmap");
+                save(path,settings,source,true);
+                status="Mappings saved.";
+        }
+    }
+    void update() {
+        std::deque<std::pair<int,int>> incoming;
+        std::deque<FileChoice> results;
+        {
+            std::scoped_lock lock(mutex);
+            incoming.swap(hits);
+            results.swap(files);
+        }
+        for (const auto& choice : results) {
+            dialogOpen=false;
+            file(choice);
+        }
+        for (const auto& [id,velocity] : incoming) dispatch(settings.midi,learnMidi,id,velocity);
+        const double elapsed=(SDL_GetTicks()-previewStart)/1000.0;
+        while (previewIndex<preview.size() && preview[previewIndex].time<=elapsed)
+            synth.play(preview[previewIndex++].tone);
+        synth.master.store(settings.master,std::memory_order_relaxed);
+    }
+    void devices() {
+        const auto now=SDL_GetTicks();
+        static Uint64 lastCheck=0;
+        if (input && now-lastCheck>=750) {
+            lastCheck=now;
+            try {
+                if (midiPort>=0 && (midiPort>=int(input->getPortCount()) || input->getPortName(midiPort)!=midiName))
+                    connect(-1);
+            } catch (const std::exception& e) { status=e.what(); }
+        }
+        if (ImGui::BeginCombo("MIDI input",midiName.empty()?"Keyboard and mouse":midiName.c_str())) {
+            if (ImGui::Selectable("Disconnect MIDI",midiPort<0)) connect(-1);
+            if (input) for (unsigned i=0;i<input->getPortCount();++i) {
+                ImGui::PushID(int(i));
+                const auto name=input->getPortName(i);
+                if (ImGui::Selectable(name.c_str(),midiPort==int(i))) connect(int(i));
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        const auto* name=audioId==SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK?"System default":SDL_GetAudioDeviceName(audioId);
+        if (ImGui::BeginCombo("Audio output",name?name:"Unavailable")) {
+            if (ImGui::Selectable("System default",audioId==SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK)) openAudio(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+            int count=0;
+            auto* ids=SDL_GetAudioPlaybackDevices(&count);
+            for (int i=0;i<count;++i) {
+                ImGui::PushID(i);
+                const auto* label=SDL_GetAudioDeviceName(ids[i]);
+                if (ImGui::Selectable(label?label:"Unnamed output",audioId==ids[i])) openAudio(ids[i]);
+                ImGui::PopID();
+            }
+            SDL_free(ids);
+            ImGui::EndCombo();
+        }
+    }
+    void pads() {
+        ImGui::SliderInt("Pads per row",&settings.columns,2,8);
+        if (!ImGui::BeginTable("pads",settings.columns,ImGuiTableFlags_SizingStretchSame)) return;
+        for (int i=0;i<padCount;++i) {
+            ImGui::TableNextColumn();
+            ImGui::PushID(i);
+            const auto& pad=settings.pads[i];
+            const bool lit=flash[i] && SDL_GetTicks()-flash[i]<135;
+            ImGui::PushStyleColor(ImGuiCol_Button,lit?ImVec4(.12f,.63f,.49f,1):ImVec4(.13f,.20f,.29f,1));
+            const auto* key=SDL_GetScancodeName(SDL_Scancode(settings.keys[i]));
+            auto label=std::string(actions[i])+"  "+(key && *key?key:"Unbound");
+            if (ImGui::Button(label.c_str(),ImVec2(-1,70))) action(i,110);
+            ImGui::PopStyleColor();
+            if (ImGui::RadioButton("Edit",settings.selected==i)) settings.selected=i;
+            ImGui::SameLine();
+            ImGui::Checkbox("Mute",&settings.pads[i].mute);
+            if (pad.track>=0 && pad.track<int(song.size())) {
+                const auto size=song[pad.track].steps.size();
+                const auto end=std::min(pad.last?std::size_t(pad.last):size,size);
+                const auto count=end>std::size_t(pad.first)?end-pad.first:0;
+                if (count) {
+                    auto cursor=sequencer.position(i,settings.sync);
+                    if (pad.loop && cursor>count) cursor=(cursor-1)%count+1;
+                    const auto caption=std::to_string(std::min(cursor,count))+" / "+std::to_string(count);
+                    ImGui::ProgressBar(float(std::min(cursor,count))/count,ImVec2(-1,0),caption.c_str());
+                }
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    void editPad() {
+        auto& p=settings.pads[settings.selected];
+        ImGui::SeparatorText(actions[settings.selected]);
+        const auto trackName=[](const Track& track){return track.name+" / Ch "+std::to_string(track.channel+1);};
+        const auto label=p.track>=0 && p.track<int(song.size())?trackName(song[p.track]):"No track";
+        if (ImGui::BeginCombo("Track and channel",label.c_str())) {
+            if (ImGui::Selectable("No track",p.track==-1)) p.track=-1;
+            for (int i=0;i<int(song.size());++i) {
+                ImGui::PushID(i);
+                if (ImGui::Selectable(trackName(song[i]).c_str(),p.track==i)) {
+                    p.track=i; p.first=p.last=0; sequencer.reset();
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        if (p.track>=0 && p.track<int(song.size())) {
+            if (ImGui::Button("Preview this track")) playPreview(p.track);
+            const auto count=int(song[p.track].steps.size());
+            int first=std::min(p.first+1,count);
+            int last=p.last?std::min(p.last,count):count;
+            if (ImGui::SliderInt("First step",&first,1,std::max(1,last))) { p.first=first-1; sequencer.reset(); }
+            if (ImGui::SliderInt("Last step",&last,first,count)) { p.last=last; sequencer.reset(); }
+        }
+        ImGui::Checkbox("Loop section",&p.loop);
+        ImGui::Combo("Synth preset",&p.voice,presets,5);
+        const char* percussion[]={"None","Kick","Snare","Hat"};
+        ImGui::Combo("Drum layer",&p.drum,percussion,4);
+        ImGui::SliderFloat("Pad gain",&p.gain,0,1);
+        ImGui::SliderInt("Transpose",&p.transpose,-48,48,"%d semitones");
+        ImGui::SliderFloat("Note duration",&p.duration,.1f,4,"%.2fx");
+        if (ImGui::TreeNode("Envelope")) {
+            ImGui::SliderFloat("Attack",&p.attack,0,2,"%.3f s");
+            ImGui::SliderFloat("Decay",&p.decay,0,2,"%.3f s");
+            ImGui::SliderFloat("Sustain",&p.sustain,0,1);
+            ImGui::SliderFloat("Release",&p.release,0,4,"%.3f s");
+            ImGui::TreePop();
+        }
+    }
+    void mappings() {
+        if (!mapping) return;
+        if (ImGui::Begin("Controls",&mapping)) {
+            ImGui::Checkbox("Allow keyboard auto-repeat",&settings.repeat);
+            if (ImGui::Button("Load profile")) dialog(3);
+            ImGui::SameLine();
+            if (ImGui::Button("Save profile")) dialog(4);
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel learn")) learnKey=learnMidi=-1;
+            if (ImGui::BeginTable("mappings",5,ImGuiTableFlags_RowBg|ImGuiTableFlags_BordersInnerH)) {
+                for (int i=0;i<actionCount;++i) {
+                    ImGui::PushID(i);
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn(); ImGui::TextUnformatted(actions[i]);
+                    ImGui::TableNextColumn();
+                    const auto* key=SDL_GetScancodeName(SDL_Scancode(settings.keys[i]));
+                    ImGui::TextUnformatted(key && *key?key:"Unbound");
+                    ImGui::TableNextColumn();
+                    if (ImGui::Button(learnKey==i?"Press a key":"Learn key")) { learnKey=i; learnMidi=-1; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Clear##key")) settings.keys[i]=0;
+                    ImGui::TableNextColumn();
+                    if (settings.midi[i]>=0) ImGui::Text("Ch %d / %d",settings.midi[i]/128+1,settings.midi[i]%128);
+                    else ImGui::TextUnformatted("Unbound");
+                    ImGui::TableNextColumn();
+                    if (ImGui::Button(learnMidi==i?"Strike a pad":"Learn MIDI")) { learnMidi=i; learnKey=-1; }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Clear##midi")) settings.midi[i]=-1;
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::TextWrapped("%s",status.c_str());
+        }
+        ImGui::End();
+        if (!mapping) learnKey=learnMidi=-1;
+    }
+    void ui() {
+        const auto* view=ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(view->WorkPos);
+        ImGui::SetNextWindowSize(view->WorkSize);
+        ImGui::Begin("DrumDrive",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoBringToFrontOnFocus);
+        ImGui::TextUnformatted("DrumDrive");
+        ImGui::SameLine(); ImGui::TextDisabled("v" DRUMDRIVE_VERSION);
+        ImGui::SameLine(); if (ImGui::Button("Controls")) { mapping=true; ImGui::SetWindowFocus("Controls"); }
+        ImGui::SameLine(); if (ImGui::Button("Help")) help=true;
+        ImGui::SeparatorText("Song");
+        if (ImGui::Button("Import MIDI")) dialog(0);
+        ImGui::SameLine(); if (ImGui::Button("Load demo")) {
+            try { demo(); } catch (const std::exception& e) { status=e.what(); }
+        }
+        ImGui::SameLine(); if (ImGui::Button("Open session")) dialog(1);
+        ImGui::SameLine(); if (ImGui::Button("Save session")) dialog(2);
+        if (ImGui::BeginCombo("Song",source.empty()?"Drop a MIDI file here":utf8Path(fromUtf8(source).filename()).c_str())) {
+            for (const auto& path : songs) if (ImGui::Selectable(path.c_str(),source==path)) {
+                try { import(path); } catch (const std::exception& e) { status=e.what(); }
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::Button(previewIndex<preview.size()?"Stop preview":"Preview arrangement")) playPreview(-1);
+        ImGui::SameLine(); if (ImGui::Button("Reset")) sequencer.reset();
+        ImGui::SameLine(); if (ImGui::Button("Panic")) stop();
+        ImGui::SameLine(); if (ImGui::Checkbox("Synchronise pads",&settings.sync)) sequencer.reset();
+        ImGui::SliderFloat("Master gain",&settings.master,0,1);
+        devices();
+        ImGui::SeparatorText("Performance");
+        pads();
+        editPad();
+        ImGui::Separator();
+        ImGui::TextWrapped("%s",status.c_str());
+        ImGui::End();
+        mappings();
+        if (help) {
+            if (ImGui::Begin("DrumDrive Help",&help)) {
+                ImGui::TextWrapped("Strike a MIDI pad, click a virtual pad, or press its key. Each hit plays the next chord or note. Select Edit under a pad to choose its track, loop range and sound.");
+                ImGui::TextWrapped("Use Controls to learn keys or MIDI inputs. For more information, open docs/USER_GUIDE.md in the distribution folder.");
+                ImGui::TextUnformatted("DrumDrive " DRUMDRIVE_VERSION " | MIT licence");
+            }
+            ImGui::End();
+        }
+    }
+};
+}
+
+int main(int argc,char** argv) {
+    if (argc==2 && std::string_view(argv[1])=="--version") {
+        SDL_Log("DrumDrive " DRUMDRIVE_VERSION);
+        return 0;
+    }
+    const bool smoke=argc>=2 && std::string_view(argv[1])=="--smoke";
+    if (smoke) {
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER,"dummy");
+        SDL_SetHint(SDL_HINT_AUDIO_DRIVER,"dummy");
+        SDL_SetHint(SDL_HINT_RENDER_DRIVER,"software");
+    }
+    if (!SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO)) return 1;
+    App app;
+    const auto* base=SDL_GetBasePath();
+    app.root=base?fromUtf8(base):std::filesystem::current_path();
+    SDL_Window* window=nullptr;
+    SDL_Renderer* renderer=nullptr;
+    if (!SDL_CreateWindowAndRenderer("DrumDrive",1100,850,SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIGH_PIXEL_DENSITY,&window,&renderer)) {
+        SDL_Log("%s",SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    app.window=window;
+    SDL_SetWindowMinimumSize(window,680,520);
+    SDL_SetRenderVSync(renderer,1);
+    ImGui::CreateContext();
+    auto& io=ImGui::GetIO();
+    io.IniFilename=nullptr;
+    auto& style=ImGui::GetStyle();
+    ImGui::StyleColorsDark();
+    style.FrameRounding=5;
+    style.WindowPadding=ImVec2(16,12);
+    style.ItemSpacing=ImVec2(9,8);
+    style.Colors[ImGuiCol_WindowBg]=ImVec4(.055f,.075f,.10f,1);
+    style.Colors[ImGuiCol_Button]=ImVec4(.13f,.24f,.34f,1);
+    style.Colors[ImGuiCol_CheckMark]=ImVec4(.24f,.80f,.66f,1);
+    style.Colors[ImGuiCol_SliderGrab]=style.Colors[ImGuiCol_CheckMark];
+    if (!ImGui_ImplSDL3_InitForSDLRenderer(window,renderer) || !ImGui_ImplSDLRenderer3_Init(renderer)) return 1;
+    app.openAudio(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    try {
+        app.input=std::make_unique<RtMidiIn>();
+        app.input->setCallback(App::midiCallback,&app);
+    } catch (const std::exception&) { app.status="MIDI backend unavailable. Keyboard and mouse are active."; }
+    try { app.demo(); } catch (const std::exception& e) { app.status=e.what(); }
+
+    bool running=true;
+    int exitCode=0;
+    if (smoke) {
+        SDL_Event key{};
+        key.type=SDL_EVENT_KEY_DOWN;
+        key.key.scancode=SDL_SCANCODE_A;
+        if (!SDL_PushEvent(&key)) exitCode=1;
+    }
+    while (running) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            try {
+                ImGui_ImplSDL3_ProcessEvent(&event);
+                if (event.type==SDL_EVENT_QUIT) running=false;
+                if (event.type==SDL_EVENT_DROP_FILE && event.drop.data) app.import(event.drop.data);
+                if (event.type==SDL_EVENT_AUDIO_DEVICE_REMOVED && event.adevice.which==app.audioId)
+                    app.openAudio(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+                if (event.type==SDL_EVENT_KEY_DOWN && !app.dialogOpen && !io.WantTextInput &&
+                    !(event.key.mod&(SDL_KMOD_CTRL|SDL_KMOD_GUI|SDL_KMOD_ALT)) && (!event.key.repeat || app.settings.repeat))
+                    app.dispatch(app.settings.keys,app.learnKey,int(event.key.scancode),110);
+            } catch (const std::exception& e) { app.status=e.what(); }
+        }
+        if (smoke) {
+            running=false;
+            if (app.song.size()!=3 || !app.audio || app.sequencer.position(0,false)!=1) exitCode=1;
+        }
+        try { app.update(); } catch (const std::exception& e) { app.status=e.what(); }
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+        try { app.ui(); } catch (const std::exception& e) { app.status=e.what(); }
+        ImGui::Render();
+        SDL_SetRenderDrawColor(renderer,14,19,26,255);
+        SDL_RenderClear(renderer);
+        ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(),renderer);
+        if (smoke && argc==3) {
+            auto* pixels=SDL_RenderReadPixels(renderer,nullptr);
+            if (!pixels || !SDL_SaveBMP(pixels,argv[2])) exitCode=1;
+            SDL_DestroySurface(pixels);
+        }
+        SDL_RenderPresent(renderer);
+    }
+    while (app.dialogOpen) {
+        SDL_PumpEvents();
+        SDL_Delay(10);
+        try { app.update(); } catch (const std::exception& e) { app.status=e.what(); }
+    }
+    app.input.reset();
+    if (app.audio) SDL_DestroyAudioStream(app.audio);
+    ImGui_ImplSDLRenderer3_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui::DestroyContext();
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return exitCode;
+}
