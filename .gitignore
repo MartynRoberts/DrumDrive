@@ -1,0 +1,10 @@
+﻿/build*/
+/dist/
+/.tools/
+/.vs/
+*.ddsong
+*.ddmap
+*.zip
+*.mid
+!assets/night-circuit.mid
+!assets/blue-shift.mid
