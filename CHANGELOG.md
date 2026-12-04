@@ -1,4 +1,12 @@
-﻿# Changelog
+# Changelog
+
+## 0.2.0
+
+- Added ymfm YM2612 synthesis, SN76489 tone/noise, SF2 import and five playback modes.
+- Added VGM/VGZ analysis, FM patch extraction and conversion of supported chip notes into hit-driven tracks.
+- Added a four-operator instrument editor, audition controls and import/export of local FM banks.
+- Preserved MIDI bank/program selection, RPN pitch range, pitch bends and modulation-wheel data within the bounded note model.
+- Version 2 sessions store instrument choices and FM banks and retain support for version 1 sessions.
 
 ## 0.1.0
 

@@ -37,7 +37,24 @@ struct Reader {
         return result;
     }
 };
-struct RawNote { uint64_t start, end; int pitch, velocity; };
+struct RawExpression { uint64_t tick; float bend, modulation; };
+struct RawNote {
+    uint64_t start, end;
+    int pitch, velocity, program, bank;
+    std::array<RawExpression,16> expression;
+    std::size_t count=0;
+    void add(RawExpression point) {
+        if (count && expression[count-1].tick==point.tick) expression[count-1]=point;
+        else if (count<expression.size()) expression[count++]=point;
+        else expression.back()=point;
+    }
+};
+struct ChannelState {
+    int bankMsb=0, bankLsb=0, program=0, wheel=8192, modulation=0, rpnMsb=127, rpnLsb=127, semitones=2, cents=0;
+    RawExpression point(uint64_t tick) const {
+        return {tick,(wheel-8192)/8192.f*(semitones+cents/100.f),modulation/127.f};
+    }
+};
 struct RawTrack { std::string name; std::map<int,std::vector<RawNote>> channels; };
 }
 bool midiHit(unsigned status, unsigned pitch, unsigned velocity) {
@@ -56,11 +73,13 @@ Song readMidi(const std::filesystem::path& file) {
         throw std::runtime_error("Use MIDI format 0 or 1 with pulses-per-quarter-note timing");
     std::vector<RawTrack> tracks;
     std::map<uint64_t,unsigned> tempos{{0,500000}};
+    unsigned notesRead=0;
     for (unsigned index=0; index<count; ++index) {
         if (input.read(4) != 0x4d54726b) throw std::runtime_error("Expected MIDI track chunk");
         auto track = input.chunk(input.read(4));
         RawTrack raw{"Track "+std::to_string(index+1), {}};
         std::map<std::pair<int,int>,std::vector<RawNote>> active;
+        std::array<ChannelState,16> channels{};
         uint64_t tick = 0;
         unsigned running = 0;
         while (track.at < track.end) {
@@ -88,8 +107,34 @@ Song readMidi(const std::filesystem::path& file) {
                 const int kind = status>>4, channel = status&15, pitch = track.byte();
                 const int velocity = kind == 12 || kind == 13 ? 0 : track.byte();
                 if (pitch >= 128 || velocity >= 128) throw std::runtime_error("Invalid MIDI channel data");
-                if (midiHit(status,pitch,velocity)) active[{channel,pitch}].push_back({tick,tick,pitch,velocity});
-                else if (kind == 8 || kind == 9) {
+                auto& state=channels[channel];
+                bool expressionChanged=false;
+                if (kind==12) state.program=pitch;
+                if (kind==14) { state.wheel=pitch+velocity*128; expressionChanged=true; }
+                if (kind==11) switch (pitch) {
+                    case 0: state.bankMsb=velocity; break;
+                    case 32: state.bankLsb=velocity; break;
+                    case 1: state.modulation=velocity; expressionChanged=true; break;
+                    case 101: state.rpnMsb=velocity; break;
+                    case 100: state.rpnLsb=velocity; break;
+                    case 6: case 38:
+                        if (!state.rpnMsb && !state.rpnLsb) {
+                            if (pitch==6) state.semitones=std::min(velocity,24);
+                            else state.cents=std::min(velocity,99);
+                            expressionChanged=true;
+                        }
+                        break;
+                }
+                if (expressionChanged) {
+                    for (auto it=active.lower_bound({channel,0});it!=active.end() && it->first.first==channel;++it)
+                        for (auto& note : it->second) note.add(state.point(tick));
+                }
+                if (midiHit(status,pitch,velocity)) {
+                    if (++notesRead>250000) throw std::runtime_error("MIDI exceeds 250,000 notes");
+                    const auto bank=channel==9?128:state.bankMsb*128+state.bankLsb;
+                    auto& note=active[{channel,pitch}].emplace_back(RawNote{tick,tick,pitch,velocity,state.program,bank,{}});
+                    if (state.wheel!=8192 || state.modulation) note.add(state.point(tick));
+                } else if (kind == 8 || kind == 9) {
                     auto match = active.find({channel,pitch});
                     if (match == active.end()) continue;
                     auto note = match->second.back();
@@ -128,7 +173,12 @@ Song readMidi(const std::filesystem::path& file) {
         for (const auto& note : notes) {
             const auto start = seconds(note.start);
             if (track.steps.empty() || track.steps.back().time != start) track.steps.push_back({start,{}});
-            track.steps.back().notes.push_back({start, std::max(0.01,seconds(note.end)-start),note.pitch,note.velocity});
+            auto& converted=track.steps.back().notes.emplace_back(Note{start,std::max(0.01,seconds(note.end)-start),
+                note.pitch,note.velocity,note.program,note.bank,{}});
+            for (std::size_t i=0;i<note.count;++i) {
+                const auto& point=note.expression[i];
+                converted.expression.add({float(seconds(point.tick)-start),point.bend,point.modulation});
+            }
         }
     }
     if (result.empty()) throw std::runtime_error("MIDI file contains no playable notes");
@@ -140,7 +190,7 @@ std::size_t Sequencer::position(int pad, bool sync) const { return sync ? shared
 void save(const std::filesystem::path& path, const Settings& settings, const std::string& song, bool profile) {
     std::ofstream out(path);
     out.imbue(std::locale::classic());
-    out << (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION") << " 1\n";
+    out << (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION") << (profile ? " 1\n" : " 2\n");
     for (std::size_t i=0;i<settings.keys.size();++i) out << settings.keys[i] << ' ' << settings.midi[i] << '\n';
     out << settings.repeat << '\n';
     if (!profile) {
@@ -149,6 +199,9 @@ void save(const std::filesystem::path& path, const Settings& settings, const std
             out << p.track << ' ' << p.voice << ' ' << p.transpose << ' ' << p.first << ' ' << p.last << ' ' << p.drum << ' '
                 << p.gain << ' ' << p.duration << ' ' << p.attack << ' ' << p.decay << ' ' << p.sustain << ' '
                 << p.release << ' ' << p.mute << ' ' << p.loop << '\n';
+        out << int(settings.mode) << ' ' << std::quoted(settings.soundFont) << '\n';
+        for (const auto& p : settings.pads) out << int(p.engine) << ' ' << p.instrument << ' ' << p.fontPreset << '\n';
+        writeBank(out,settings.instruments);
     }
     out.close();
     if (!out) throw std::runtime_error("Could not save configuration");
@@ -161,7 +214,7 @@ void load(const std::filesystem::path& path, Settings& settings, std::string& so
     std::string magic;
     int version = 0;
     in >> magic >> version;
-    if (version != 1 || magic != (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION"))
+    if ((version != 1 && (profile || version != 2)) || magic != (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION"))
         throw std::runtime_error("Unsupported configuration format");
     for (std::size_t i=0;i<next.keys.size();++i) {
         in >> next.keys[i] >> next.midi[i];
@@ -184,68 +237,29 @@ void load(const std::filesystem::path& path, Settings& settings, std::string& so
                 !valid(p.decay,0,2) || !valid(p.sustain,0,1) || !valid(p.release,0,4))
                 throw std::runtime_error("Invalid pad settings");
         }
+        next.mode=Mode::StandardMidi;
+        next.soundFont.clear();
+        next.instruments=defaultInstruments();
+        for (auto& pad : next.pads) { pad.engine=Engine::Legacy; pad.instrument=0; pad.fontPreset=-1; }
+        if (version==2) {
+            int mode=-1;
+            in >> mode >> std::quoted(next.soundFont);
+            if (mode<0 || mode>4) throw std::runtime_error("Invalid playback mode");
+            next.mode=Mode(mode);
+            for (auto& pad : next.pads) {
+                int engine=-1;
+                in >> engine >> pad.instrument >> pad.fontPreset;
+                if (engine<0 || engine>3 || pad.instrument < -1 || pad.instrument>=256 || pad.fontPreset < -1 || pad.fontPreset>65535)
+                    throw std::runtime_error("Invalid sound assignment");
+                pad.engine=Engine(engine);
+            }
+            next.instruments=readBank(in);
+            for (const auto& pad : next.pads) if (pad.instrument>=int(next.instruments.size()))
+                throw std::runtime_error("FM instrument missing from session");
+        }
     }
     if (!in) throw std::runtime_error("Incomplete configuration");
     settings = next;
     song = std::move(nextSong);
-}
-void Synth::play(Tone tone) {
-    const auto at = head.load(std::memory_order_relaxed);
-    if (at-tail.load(std::memory_order_acquire) == queue.size()) return;
-    queue[at%queue.size()] = {tone,generation.load(std::memory_order_relaxed)};
-    head.store(at+1,std::memory_order_release);
-}
-void Synth::panic() {
-    generation.fetch_add(1,std::memory_order_release);
-}
-void Synth::render(float* output, int frames) {
-    constexpr double sampleTime = 1.0/48000;
-    constexpr double tau = 2*std::numbers::pi;
-    const auto end = head.load(std::memory_order_acquire);
-    const auto current = generation.load(std::memory_order_acquire);
-    auto at = tail.load(std::memory_order_relaxed);
-    if (seenGeneration != current) {
-        for (auto& v : voices) v.active = false;
-        seenGeneration = current;
-    }
-    while (at != end) {
-        const auto request = queue[at++%queue.size()];
-        if (request.generation != current) continue;
-        const auto& tone = request.tone;
-        voices[nextVoice++%voices.size()] = {tone,0,0,440*std::exp2((tone.pitch-69)/12.0),true};
-    }
-    tail.store(at,std::memory_order_release);
-    const float level = master.load(std::memory_order_relaxed);
-    for (int i=0;i<frames;++i) {
-        double sum = 0;
-        for (auto& v : voices) {
-            if (!v.active) continue;
-            const auto& t = v.tone;
-            if (v.age >= t.duration+t.release) { v.active=false; continue; }
-            auto envelope = [&](double age) {
-                if (age<t.attack) return age/t.attack;
-                if (age<t.attack+t.decay) return 1-(1-t.sustain)*(age-t.attack)/t.decay;
-                return double(t.sustain);
-            };
-            const double gain = v.age<t.duration ? envelope(v.age) : envelope(t.duration)*(1-(v.age-t.duration)/t.release);
-            double signal = 0, frequency = v.frequency;
-            switch (t.voice) {
-                case 0: signal=std::sin(tau*v.phase+2.3*std::exp(-v.age*4)*std::sin(tau*2*v.phase)); break;
-                case 1: signal=v.phase<0.5 ? 0.6 : -0.6; break;
-                case 2: signal=1-4*std::abs(v.phase-0.5); break;
-                case 3: signal=v.phase<0.22 ? 0.7 : -0.35; break;
-                case 4: signal=2*v.phase-1; break;
-                case 5: frequency=46+120*std::exp(-v.age*38); signal=std::sin(tau*v.phase)*std::exp(-v.age*13); break;
-                default:
-                    noise ^= noise<<13; noise ^= noise>>17; noise ^= noise<<5;
-                    signal=(double(noise)/2147483648.0-1)*std::exp(-v.age*(t.voice==6?20:55));
-            }
-            sum += signal*gain*t.gain*0.3;
-            v.phase += frequency*sampleTime;
-            v.phase -= std::floor(v.phase);
-            v.age += sampleTime;
-        }
-        output[i]=float(std::tanh(sum*level));
-    }
 }
 }

@@ -1,4 +1,4 @@
-﻿# User guide
+# User guide
 
 ## Perform
 
@@ -11,3 +11,14 @@ Drag a MIDI file into the window or choose **Import MIDI**. Pick the track/chann
 ## Mix and save
 
 Each pad has gain, transposition, note-length scaling and an ADSR envelope. Choose an audio device in **Audio output** and adjust **Master gain**. **Save session** stores pad and mapping settings with a local reference to the MIDI file. Keep that file at its saved path. The Controls window saves reusable mappings separately. All files are stored where you choose.
+
+
+## Playback modes
+
+- **Standard MIDI** follows original bank and program data with a loaded SF2, or uses the internal software voices.
+- **Custom SoundFont** lets you override the preset per assigned track.
+- **Mega Drive hardware** uses YM2612 FM or SN76489 PSG.
+- **VGM-derived** uses YM2612 patches and follows imported PSG channels automatically.
+- **Hybrid** mixes the engine chosen on each pad.
+
+See the [instrument editor](INSTRUMENT_EDITOR.md) to audition or edit patches.

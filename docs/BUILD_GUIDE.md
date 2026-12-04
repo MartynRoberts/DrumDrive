@@ -17,4 +17,4 @@ ctest --test-dir build -C Release --output-on-failure
 cpack --config build/CPackConfig.cmake -C Release
 ```
 
-Dependency source downloads occur at configure time. For offline builds, prefetch source archives and set FETCHCONTENT_SOURCE_DIR_SDL, FETCHCONTENT_SOURCE_DIR_IMGUI and FETCHCONTENT_SOURCE_DIR_RTMIDI to the extracted directories. Add -DDRUMDRIVE_DESKTOP=OFF to build and test the core without desktop dependencies.
+Dependency source downloads occur at configure time. For offline builds, prefetch source archives and set FETCHCONTENT_SOURCE_DIR_SDL, FETCHCONTENT_SOURCE_DIR_IMGUI FETCHCONTENT_SOURCE_DIR_RTMIDI, FETCHCONTENT_SOURCE_DIR_YMFM, FETCHCONTENT_SOURCE_DIR_TSF and FETCHCONTENT_SOURCE_DIR_MINIZ to the extracted directories. Add -DDRUMDRIVE_DESKTOP=OFF to build and test the core without desktop dependencies.
