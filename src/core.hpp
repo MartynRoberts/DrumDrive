@@ -1,5 +1,7 @@
 #pragma once
+#include "instruments.hpp"
 #include <algorithm>
+#include <memory>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -8,9 +10,9 @@
 #include <vector>
 
 namespace dd {
-struct Note { double start, duration; int pitch, velocity; };
+struct Note { double start, duration; int pitch, velocity; int program=0, bank=0; Expression expression; int instrument=-1, psgNoise=-1; };
 struct Step { double time; std::vector<Note> notes; };
-struct Track { std::string name; int channel; std::vector<Step> steps; };
+struct Track { std::string name; int channel; std::vector<Step> steps; Engine engine=Engine::Legacy; int instrument=-1; };
 using Song = std::vector<Track>;
 Song readMidi(const std::filesystem::path& file);
 bool midiHit(unsigned status, unsigned pitch, unsigned velocity);
@@ -25,12 +27,17 @@ struct Pad {
     int track = -1, voice = 0, transpose = 0, first = 0, last = 0, drum = 0;
     float gain = 0.7f, duration = 1, attack = 0.004f, decay = 0.12f, sustain = 0.55f, release = 0.09f;
     bool mute = false, loop = true;
+    Engine engine=Engine::Legacy;
+    int instrument=-1, fontPreset=-1;
 };
 struct Settings {
     std::array<Pad, padCount> pads;
     std::array<int, actionCount> keys{4,22,7,9,13,14,15,51,21,44,19,43,17,16};
     std::array<int, actionCount> midi;
     bool sync = false, repeat = false;
+    Mode mode=Mode::StandardMidi;
+    InstrumentBank instruments=defaultInstruments();
+    std::string soundFont;
     int selected = 0, columns = 4;
     float master = 0.65f;
     Settings() { midi.fill(-1); }
@@ -67,15 +74,44 @@ private:
 struct Tone {
     int voice = 0, pitch = 60;
     float gain = 0.5f, duration = 0.2f, attack = 0.004f, decay = 0.12f, sustain = 0.55f, release = 0.09f;
+    Engine engine=Engine::Legacy;
+    FmPatch patch;
+    Expression expression;
+    int preset=-1, psgNoise=-1;
+    float velocity=1;
+};
+class SoundFont {
+    struct Data;
+    std::unique_ptr<Data> data;
+    friend class Synth;
+public:
+    explicit SoundFont(const std::filesystem::path&);
+    ~SoundFont();
+    int presetCount() const;
+    const char* presetName(int) const;
+    int presetIndex(int bank,int program) const;
 };
 class Synth {
-    struct Voice { Tone tone; double age = 0, phase = 0, frequency = 0; bool active = false; };
+    struct Retro;
+    std::unique_ptr<Retro> retro;
+    struct Voice {
+        Tone tone;
+        double age=0, phase=0, frequency=0;
+        float modulation=0;
+        unsigned expressionIndex=0, pitchFrames=0, noise=0;
+        bool active=false, released=false;
+    };
     std::array<Voice,64> voices{};
     struct Request { Tone tone; unsigned generation; };
     std::array<Request,512> queue{};
     std::atomic<unsigned> head{0}, tail{0}, generation{0};
-    unsigned seenGeneration = 0, nextVoice = 0, noise = 6251;
+    unsigned seenGeneration = 0, nextVoice = 0, nextFm = 0, noise = 6251;
 public:
+    Synth();
+    ~Synth();
+    const SoundFont* font() const;
+    // Suspend external rendering while replacing a bank.
+    void replaceFont(std::unique_ptr<SoundFont>);
     std::atomic<float> master{0.65f};
     void play(Tone tone);
     void panic();

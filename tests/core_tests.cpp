@@ -1,4 +1,6 @@
 #include "core.hpp"
+#include "vgm.hpp"
+#include <numeric>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -16,6 +18,20 @@ int main(int argc,char** argv) {
     try {
         std::filesystem::create_directory(temp);
         auto song=readMidi(argv[1]);
+        const auto fixtures=std::filesystem::path(argv[1]).parent_path().parent_path()/"tests"/"fixtures";
+        const auto expression=readMidi(fixtures/"expression.mid")[0].steps[0].notes[0];
+        check(expression.program==40 && expression.expression.count==2 &&
+            std::abs(expression.expression.points[1].time-.25f)<.001f &&
+            std::abs(expression.expression.points[1].bend-1)<.001f &&
+            expression.expression.points[0].modulation>.7f,"MIDI program, bend and modulation");
+        auto vgm=readVgm(fixtures/"original.vgm");
+        auto vgz=readVgm(fixtures/"original.vgz");
+        check(vgm.fmChannels==1 && vgm.psgChannels==1 && vgm.dacWrites==1 && vgm.song.size()==2 &&
+            vgm.instruments.size()==1 && vgm.instruments[0].patch==vgz.instruments[0].patch,"VGM/VGZ chip and patch analysis");
+        const auto& vgmNote=vgm.song[0].steps[0].notes[0];
+        check(std::abs(vgmNote.duration-.2)<.001 && vgmNote.expression.count>=2,"VGM note duration and bend");
+        saveBank(temp/"patch.ddfm",vgm.instruments);
+        check(loadBank(temp/"patch.ddfm")[0].patch==vgm.instruments[0].patch,"FM bank round trip");
         check(song.size()==3,"demo channels");
         check(song[2].steps.front().notes.size()==3,"chord grouping");
         check(std::abs(song[0].steps[1].time-.25)<.001,"preview tempo");
@@ -54,12 +70,36 @@ int main(int argc,char** argv) {
             "keyboard and MIDI dispatch to the same pad");
         settings.master=.42f;
         std::string path="a song.mid";
+        settings.mode=Mode::Hybrid;
+        settings.soundFont="bank.sf2";
+        settings.instruments.push_back(vgm.instruments[0]);
+        settings.pads[0].engine=Engine::Ym2612;
+        settings.pads[0].instrument=int(settings.instruments.size()-1);
+        settings.pads[1].engine=Engine::SoundFont;
+        settings.pads[1].fontPreset=42;
         save(temp/"session.ddsong",settings,path,false);
         Settings restored;
         std::string restoredPath;
         load(temp/"session.ddsong",restored,restoredPath,false);
         check(restoredPath==path && restored.sync && restored.master==settings.master &&
             restored.pads[0].first==1 && restored.midi[0]==settings.midi[0],"session round trip");
+        check(restored.mode==Mode::Hybrid && restored.soundFont==settings.soundFont &&
+            restored.pads[0].engine==Engine::Ym2612 && restored.pads[1].fontPreset==42 &&
+            restored.instruments.back().patch==settings.instruments.back().patch,"sound settings round trip");
+        {
+            const auto v1=temp/"legacy.ddsong";
+            std::ofstream out(v1);
+            out<<"DRUMDRIVE-SESSION 1\n";
+            for (auto key : Settings().keys) out<<key<<" -1\n";
+            out<<"0\n\"legacy.mid\"\n0 0.5 4\n";
+            for (int i=0;i<padCount;++i) out<<"-1 0 0 0 0 0 0.7 1 0.004 0.12 0.55 0.09 0 1\n";
+            out.close();
+            auto previous=restored;
+            std::string legacyPath;
+            load(v1,previous,legacyPath,false);
+            check(previous.mode==Mode::StandardMidi && previous.soundFont.empty() &&
+                previous.pads[0].engine==Engine::Legacy && legacyPath=="legacy.mid","legacy session migration");
+        }
         settings.keys[0]=99;
         save(temp/"layout.ddmap",settings,path,true);
         load(temp/"layout.ddmap",restored,restoredPath,true);
@@ -81,6 +121,42 @@ int main(int argc,char** argv) {
         synth.panic();
         synth.render(output.data(),int(output.size()));
         check(std::all_of(output.begin(),output.end(),[](float n){return n==0;}),"panic");
+        const auto signal=[&] {
+            synth.render(output.data(),int(output.size()));
+            const auto [lo,hi]=std::minmax_element(output.begin(),output.end());
+            return *hi-*lo;
+        };
+        Tone fm{0,69,.8f,.25f,.001f,.03f,1,.08f};
+        fm.engine=Engine::Ym2612;
+        fm.patch=vgm.instruments[0].patch;
+        synth.play(fm);
+        check(signal()>.01f,"YM2612 audio output");
+        int crossings=0;
+        const auto center=std::accumulate(output.begin(),output.end(),0.f)/output.size();
+        for (std::size_t i=1;i<output.size();++i) crossings+=output[i-1]<=center && output[i]>center;
+        check(crossings>=8 && crossings<=11,"YM2612 A4 pitch");
+        synth.panic();
+        Tone psg=fm;
+        psg.engine=Engine::Psg;
+        synth.play(psg);
+        check(signal()>.05f,"SN76489 tone");
+        synth.panic();
+        psg.psgNoise=4;
+        synth.play(psg);
+        check(signal()>.05f,"SN76489 noise");
+        synth.panic();
+        auto font=std::make_unique<SoundFont>(fixtures/"original.sf2");
+        check(font->presetCount()==1 && font->presetIndex(0,0)==0,"SoundFont preset index");
+        synth.replaceFont(std::move(font));
+        Tone sf=fm;
+        sf.engine=Engine::SoundFont;
+        sf.preset=0;
+        synth.play(sf);
+        check(signal()>.01f,"SoundFont audio output");
+        synth.play(fm);
+        check(signal()>.01f,"hybrid playback");
+        synth.panic();
+        check(signal()==0,"hybrid panic");
         std::filesystem::remove_all(temp);
     } catch (const std::exception& e) {
         std::filesystem::remove_all(temp);

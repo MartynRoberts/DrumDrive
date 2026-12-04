@@ -1,4 +1,4 @@
-﻿name: Build and test
+name: Build and test
 on:
   push:
     branches: [main]
@@ -21,7 +21,23 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxkbcommon-dev libgl-dev
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Configure Windows with LLVM-MinGW
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'llvm-mingw.zip'
+          $prefix = Join-Path $env:RUNNER_TEMP 'llvm-mingw-20251118-ucrt-x86_64'
+          Invoke-WebRequest -Uri 'https://github.com/mstorsjo/llvm-mingw/releases/download/20251118/llvm-mingw-20251118-ucrt-x86_64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'D14A2022C095B83404B64A249406478D852821D31BEAA32ABE31C932832B3538') { throw 'LLVM-MinGW checksum mismatch' }
+          tar.exe -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $toolchain = $prefix.Replace('\', '/')
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_C_COMPILER=$toolchain/bin/clang.exe" "-DCMAKE_CXX_COMPILER=$toolchain/bin/clang++.exe" `
+            -DCMAKE_EXE_LINKER_FLAGS=-static "-DDRUMDRIVE_TOOLCHAIN_NOTICE=$toolchain/LICENSE.TXT"
+      - name: Configure macOS or Linux
+        if: runner.os != 'Windows'
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --config Release --parallel 4
       - run: ctest --test-dir build -C Release --output-on-failure
       - run: cpack --config build/CPackConfig.cmake -C Release -B dist

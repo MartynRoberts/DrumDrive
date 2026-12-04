@@ -1,4 +1,4 @@
-﻿/build*/
+/build*/
 /dist/
 /.tools/
 /.vs/
@@ -8,3 +8,12 @@
 *.mid
 !assets/night-circuit.mid
 !assets/blue-shift.mid
+
+*.vgm
+*.vgz
+*.sf2
+*.ddfm
+!tests/fixtures/original.vgm
+!tests/fixtures/original.vgz
+!tests/fixtures/original.sf2
+!tests/fixtures/expression.mid
