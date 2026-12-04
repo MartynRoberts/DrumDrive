@@ -17,7 +17,7 @@ Each pad has gain, transposition, note-length scaling and an ADSR envelope. Choo
 
 - **Standard MIDI** follows original bank and program data with a loaded SF2, or uses the internal software voices.
 - **Custom SoundFont** lets you override the preset per assigned track.
-- **Mega Drive hardware** uses YM2612 FM or SN76489 PSG.
+- **Mega Drive hardware** uses YM2612 FM or SN76489 PSG. The FM instrument's automatic option selects an original patch family from the MIDI program.
 - **VGM-derived** uses YM2612 patches and follows imported PSG channels automatically.
 - **Hybrid** mixes the engine chosen on each pad.
 
