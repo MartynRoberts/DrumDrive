@@ -307,13 +307,13 @@ struct App {
     void dialog(int op) {
         if (dialogOpen) return;
         dialogOpen=true;
-        static const SDL_DialogFileFilter midiFilter{"MIDI files","mid;midi"};
+        static const SDL_DialogFileFilter songFilter{"MIDI, VGM and VGZ files","mid;midi;vgm;vgz"};
         static const SDL_DialogFileFilter sessionFilter{"DrumDrive sessions","ddsong"};
         static const SDL_DialogFileFilter profileFilter{"Mapping profiles","ddmap"};
         static const SDL_DialogFileFilter sf2Filter{"SoundFont 2","sf2"};
         static const SDL_DialogFileFilter vgmFilter{"VGM and VGZ","vgm;vgz"};
         static const SDL_DialogFileFilter bankFilter{"DrumDrive FM banks","ddfm"};
-        const auto* filter=op==0?&midiFilter:op<=2?&sessionFilter:op<=4?&profileFilter:
+        const auto* filter=op==0?&songFilter:op<=2?&sessionFilter:op<=4?&profileFilter:
             op==5?&sf2Filter:op<=7?&vgmFilter:&bankFilter;
         auto* context=new std::pair{this,op};
         if (op==2 || op==4 || op==9) SDL_ShowSaveFileDialog(fileCallback,context,window,filter,1,nullptr);
@@ -674,13 +674,13 @@ struct App {
         ImGui::SeparatorText("Song");
         auto mode=int(settings.mode);
         if (ImGui::Combo("Playback mode",&mode,modes,5)) { stop(); settings.mode=Mode(mode); }
-        if (ImGui::Button("Import MIDI")) dialog(0);
+        if (ImGui::Button("Import song")) dialog(0);
         ImGui::SameLine(); if (ImGui::Button("Load demo")) {
             try { demo(); } catch (const std::exception& e) { status=e.what(); }
         }
         ImGui::SameLine(); if (ImGui::Button("Open session")) dialog(1);
         ImGui::SameLine(); if (ImGui::Button("Save session")) dialog(2);
-        if (ImGui::BeginCombo("Song",source.empty()?"Drop a MIDI file here":utf8Path(fromUtf8(source).filename()).c_str())) {
+        if (ImGui::BeginCombo("Song",source.empty()?"Drop a MIDI, VGM or VGZ file here":utf8Path(fromUtf8(source).filename()).c_str())) {
             for (const auto& path : songs) if (ImGui::Selectable(path.c_str(),source==path)) {
                 try { import(path); } catch (const std::exception& e) { status=e.what(); }
             }
@@ -764,8 +764,14 @@ int main(int argc,char** argv) {
         try {
             const auto directory=fromUtf8(argv[2]);
             app.drop(utf8Path(directory/"original.sf2"));
-            app.drop(utf8Path(directory/"original.vgz"));
-            if (!app.synth.font() || app.song.size()!=2 || app.settings.mode!=Mode::Vgm) exitCode=1;
+            app.file({0,utf8Path(directory/"expression.mid")});
+            if (app.song.size()!=1 || app.song.front().steps.front().notes.front().program!=40) exitCode=1;
+            for (const auto* name : {"original.vgm","original.vgz"}) {
+                const auto path=utf8Path(directory/name);
+                app.file({0,path});
+                if (app.source!=path || app.song.size()!=2 || app.settings.mode!=Mode::Vgm) exitCode=1;
+            }
+            if (!app.synth.font()) exitCode=1;
             app.settings.mode=Mode::Hybrid;
             app.settings.pads[1].engine=Engine::SoundFont;
             app.playPreview(-1);

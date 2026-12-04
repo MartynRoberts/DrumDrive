@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- The main Import song picker opens MIDI, VGM and VGZ files.
+
 ## 0.2.0
 
 - Added ymfm YM2612 synthesis, SN76489 tone/noise, SF2 import and five playback modes.

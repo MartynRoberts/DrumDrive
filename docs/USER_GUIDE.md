@@ -6,7 +6,7 @@ Start with Night Circuit. Clicking a pad or pressing its assigned key plays the 
 
 ## Arrange
 
-Drag a MIDI file into the window or choose **Import MIDI**. Pick the track/channel, first step and last step under the selected pad. Use **Preview this track** to hear one group or **Preview arrangement** for the imported timing with internal presets. **Synchronise pads** advances one shared step across assigned tracks on every hit. **Reset** rewinds and **Panic** clears active voices and preview.
+Choose **Import song** or drop a .mid, .midi, .vgm or .vgz into the window. Pick the track/channel, first step and last step under the selected pad. Use **Preview this track** to hear one group or **Preview arrangement** for the imported timing with internal presets. **Synchronise pads** advances one shared step across assigned tracks on every hit. **Reset** rewinds and **Panic** clears active voices and preview.
 
 ## Mix and save
 
