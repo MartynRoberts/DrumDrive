@@ -190,7 +190,7 @@ std::size_t Sequencer::position(int pad, bool sync) const { return sync ? shared
 void save(const std::filesystem::path& path, const Settings& settings, const std::string& song, bool profile) {
     std::ofstream out(path);
     out.imbue(std::locale::classic());
-    out << (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION") << (profile ? " 1\n" : " 2\n");
+    out << (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION") << (profile ? " 1\n" : " 3\n");
     for (std::size_t i=0;i<settings.keys.size();++i) out << settings.keys[i] << ' ' << settings.midi[i] << '\n';
     out << settings.repeat << '\n';
     if (!profile) {
@@ -202,6 +202,11 @@ void save(const std::filesystem::path& path, const Settings& settings, const std
         out << int(settings.mode) << ' ' << std::quoted(settings.soundFont) << '\n';
         for (const auto& p : settings.pads) out << int(p.engine) << ' ' << p.instrument << ' ' << p.fontPreset << '\n';
         writeBank(out,settings.instruments);
+        out << settings.mono << ' ' << settings.vgmMix.loop << ' ' << settings.vgmMix.mute << ' ' << settings.vgmMix.solo
+            << ' ' << settings.vgmMix.fm << ' ' << settings.vgmMix.psg << ' ' << settings.vgmMix.dac << '\n';
+        for (float gain : settings.vgmMix.gain) out << gain << ' ' ;
+        out << '\n';
+        for (const auto& p : settings.pads) out << p.sample << ' ' << p.authenticVelocity << ' ' << p.authenticDuration << '\n';
     }
     out.close();
     if (!out) throw std::runtime_error("Could not save configuration");
@@ -214,7 +219,7 @@ void load(const std::filesystem::path& path, Settings& settings, std::string& so
     std::string magic;
     int version = 0;
     in >> magic >> version;
-    if ((version != 1 && (profile || version != 2)) || magic != (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION"))
+    if ((version != 1 && (profile || (version != 2 && version != 3))) || magic != (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION"))
         throw std::runtime_error("Unsupported configuration format");
     for (std::size_t i=0;i<next.keys.size();++i) {
         in >> next.keys[i] >> next.midi[i];
@@ -241,10 +246,13 @@ void load(const std::filesystem::path& path, Settings& settings, std::string& so
         next.soundFont.clear();
         next.instruments=defaultInstruments();
         for (auto& pad : next.pads) { pad.engine=Engine::Legacy; pad.instrument=0; pad.fontPreset=-1; }
-        if (version==2) {
+        next.mono=false;
+        next.vgmMix={};
+        for (auto& p : next.pads) { p.sample=-1; p.authenticVelocity=false; p.authenticDuration=false; }
+        if (version>=2) {
             int mode=-1;
             in >> mode >> std::quoted(next.soundFont);
-            if (mode<0 || mode>4) throw std::runtime_error("Invalid playback mode");
+            if (mode<0 || mode>7) throw std::runtime_error("Invalid playback mode");
             next.mode=Mode(mode);
             for (auto& pad : next.pads) {
                 int engine=-1;
@@ -256,6 +264,21 @@ void load(const std::filesystem::path& path, Settings& settings, std::string& so
             next.instruments=readBank(in);
             for (const auto& pad : next.pads) if (pad.instrument>=int(next.instruments.size()))
                 throw std::runtime_error("FM instrument missing from session");
+        }
+    }
+    if (!profile && version>=3) {
+        auto& mix=next.vgmMix;
+        in >> next.mono >> mix.loop >> mix.mute >> mix.solo >> mix.fm >> mix.psg >> mix.dac;
+        auto valid=[](float gain){return gain>=0 && gain<=2;};
+        if (mix.mute>=(1u<<vgmChannels) || mix.solo>=(1u<<vgmChannels) || !valid(mix.fm) || !valid(mix.psg) || !valid(mix.dac))
+            throw std::runtime_error("Invalid VGM mixer");
+        for (float& gain : mix.gain) {
+            in >> gain;
+            if (!valid(gain)) throw std::runtime_error("Invalid VGM channel gain");
+        }
+        for (auto& p : next.pads) {
+            in >> p.sample >> p.authenticVelocity >> p.authenticDuration;
+            if (p.sample < -1 || p.sample>=128) throw std::runtime_error("Invalid sample assignment");
         }
     }
     if (!in) throw std::runtime_error("Incomplete configuration");

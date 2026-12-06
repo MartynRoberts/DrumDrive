@@ -29,7 +29,7 @@ InstrumentBank readBank(std::istream&);
 void saveBank(const std::filesystem::path&, const InstrumentBank&);
 InstrumentBank loadBank(const std::filesystem::path&);
 enum class Engine { Legacy, Ym2612, Psg, SoundFont };
-enum class Mode { StandardMidi, SoundFont, MegaDrive, Vgm, Hybrid };
+enum class Mode { StandardMidi, SoundFont, MegaDrive, Vgm, Hybrid, OriginalVgm, VgmSolo, VgmAuthentic };
 
 struct ExpressionPoint { float time = 0, bend = 0, modulation = 0; };
 struct Expression {

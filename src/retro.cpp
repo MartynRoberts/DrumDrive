@@ -17,7 +17,7 @@ double frequency(int pitch,float bend) { return 440.0*std::exp2((pitch-69+bend)/
 struct OPNVoice {
     ymfm::ymfm_interface interface;
     ymfm::ym2612 chip{interface};
-    float previous=0, current=0;
+    Stereo previous{}, current{};
     double phase=0;
     unsigned lastFrequency=0xffff;
     void reg(uint8_t address,uint8_t value) {
@@ -39,26 +39,27 @@ struct OPNVoice {
         chip.reset();
         lastFrequency=0xffff;
         phase=0;
-        previous=current=0;
+        previous=current={};
         reg(0x22,tone.patch.lfo);
         reg(0xb0,tone.patch.algorithmFeedback);
-        reg(0xb4,0xc0|tone.patch.modulation);
+        reg(0xb4,tone.pan|tone.patch.modulation);
         for (int op=0;op<4;++op)
             for (int field=0;field<7;++field)
                 reg(uint8_t(0x30+field*16+4*op),tone.patch.operators[op][field]);
         pitch(frequency(tone.pitch,0));
         reg(0x28,0xf0);
     }
-    float tick() {
+    Stereo tick() {
         phase+=chip.sample_rate(fmClock)/sampleRate;
         while (phase>=1) {
             ymfm::ym2612::output_data out;
             chip.generate(&out);
             previous=current;
-            current=(out.data[0]+out.data[1])/65536.f;
+            current={out.data[0]/32768.f,out.data[1]/32768.f};
             phase-=1;
         }
-        return float(previous+(current-previous)*phase);
+        return {float(previous.left+(current.left-previous.left)*phase),
+            float(previous.right+(current.right-previous.right)*phase)};
     }
 };
 struct FontChannel {
@@ -85,7 +86,7 @@ SoundFont::SoundFont(const std::filesystem::path& path) : data(std::make_unique<
     data->font=tsf_load_memory(bytes.data(),int(bytes.size()));
     auto* font=data->font;
     if (!font || tsf_get_presetcount(font)==0) throw std::runtime_error("SoundFont contains no playable presets");
-    tsf_set_output(font,TSF_MONO,int(sampleRate),0);
+    tsf_set_output(font,TSF_STEREO_INTERLEAVED,int(sampleRate),0);
     if (!tsf_set_max_voices(font,96)) throw std::runtime_error("Could not allocate SoundFont voices");
     for (int i=0;i<fontChannels;++i)
         if (!tsf_channel_set_presetindex(font,i,0)) throw std::runtime_error("Could not initialise SoundFont channels");
@@ -99,8 +100,9 @@ struct Synth::Retro {
     std::array<OPNVoice,16> fm;
     std::unique_ptr<SoundFont> soundFont;
     std::array<FontChannel,fontChannels> channels{};
-    std::array<float,16> fontAudio{};
-    unsigned fontPosition=fontAudio.size(), nextChannel=0;
+    static constexpr unsigned fontFrames=16;
+    std::array<float,2*fontFrames> fontAudio{};
+    unsigned fontPosition=fontFrames, nextChannel=0;
     void silence() {
         if (soundFont) {
             auto* font=soundFont->data->font;
@@ -108,7 +110,7 @@ struct Synth::Retro {
             for (int i=0;i<font->voiceNum;++i) tsf_voice_kill(&font->voices[i]);
         }
         channels.fill({});
-        fontPosition=fontAudio.size();
+        fontPosition=fontFrames;
     }
     void note(const Tone& tone) {
         if (!soundFont || tone.preset<0 || tone.preset>=soundFont->presetCount()) return;
@@ -122,9 +124,9 @@ struct Synth::Retro {
         tsf_channel_note_on(font,index,tone.pitch,std::clamp(tone.velocity,0.01f,1.f));
         channels[index]={tone.pitch,0,0,unsigned(tone.duration*sampleRate),tone.expression,true};
     }
-    float fontTick() {
-        if (!soundFont) return 0;
-        if (fontPosition==fontAudio.size()) {
+    Stereo fontTick() {
+        if (!soundFont) return {};
+        if (fontPosition==fontFrames) {
             auto* font=soundFont->data->font;
             for (int i=0;i<fontChannels;++i) {
                 auto& channel=channels[i];
@@ -142,12 +144,13 @@ struct Synth::Retro {
                     tsf_channel_note_off(font,i,channel.pitch);
                     channel.active=false;
                 }
-                channel.frames+=fontAudio.size();
+                channel.frames+=fontFrames;
             }
-            tsf_render_float(font,fontAudio.data(),int(fontAudio.size()),0);
+            tsf_render_float(font,fontAudio.data(),fontFrames,0);
             fontPosition=0;
         }
-        return fontAudio[fontPosition++];
+        const auto index=2*fontPosition++;
+        return {fontAudio[index],fontAudio[index+1]};
     }
 };
 
@@ -167,7 +170,9 @@ void Synth::play(Tone tone) {
 }
 void Synth::panic() { generation.fetch_add(1,std::memory_order_release); }
 
-void Synth::render(float* output,int frames) {
+void Synth::render(float* output,int frames) { renderOutput(output,frames,false); }
+void Synth::renderStereo(float* output,int frames) { renderOutput(output,frames,true); }
+void Synth::renderOutput(float* output,int frames,bool stereo) {
     constexpr double sampleTime=1/sampleRate;
     constexpr double tau=6.283185307179586;
     const auto end=head.load(std::memory_order_acquire);
@@ -199,7 +204,7 @@ void Synth::render(float* output,int frames) {
     tail.store(at,std::memory_order_release);
     const auto level=master.load(std::memory_order_relaxed);
     for (int i=0;i<frames;++i) {
-        double sum=retro->fontTick()*0.48;
+        auto sum=retro->fontTick()*0.48f;
         for (unsigned index=0;index<voices.size();++index) {
             auto& v=voices[index];
             if (!v.active) continue;
@@ -222,7 +227,9 @@ void Synth::render(float* output,int frames) {
                 auto& chip=retro->fm[index];
                 if (!v.released && v.age>=t.duration) { chip.reg(0x28,0); v.released=true; }
                 if (v.pitchFrames++%32==0) chip.pitch(hz);
-                signal=chip.tick()*2;
+                sum+=chip.tick()*float(gain*t.gain*0.6);
+                v.age+=sampleTime;
+                continue;
             } else if (t.engine==Engine::Psg) {
                 const double divider=std::clamp(std::round(psgClock/(32*hz)),1.0,1023.0);
                 hz=psgClock/(32*divider);
@@ -250,12 +257,15 @@ void Synth::render(float* output,int frames) {
                     noise^=noise<<13; noise^=noise>>17; noise^=noise<<5;
                     signal=(double(noise)/2147483648.0-1)*std::exp(-v.age*(t.voice==6?20:55));
             }
-            sum+=signal*gain*t.gain*0.3;
+            const auto sample=float(signal*gain*t.gain*0.3);
+            if (t.pan&128) sum.left+=sample;
+            if (t.pan&64) sum.right+=sample;
             v.phase+=hz*sampleTime;
             v.phase-=std::floor(v.phase);
             v.age+=sampleTime;
         }
-        output[i]=float(std::tanh(sum*level));
+        if (stereo) { output[i*2]=sum.left; output[i*2+1]=sum.right; }
+        else output[i]=std::tanh((sum.left+sum.right)*0.5f*level);
     }
 }
 }
