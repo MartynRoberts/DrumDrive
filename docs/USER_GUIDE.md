@@ -15,10 +15,13 @@ Each pad has gain, transposition, note-length scaling and an ADSR envelope. Choo
 
 ## Playback modes
 
-- **Standard MIDI** follows original bank and program data with a loaded SF2, or uses the internal software voices.
-- **Custom SoundFont** lets you override the preset per assigned track.
-- **Mega Drive hardware** uses YM2612 FM or SN76489 PSG. The FM instrument's automatic option selects an original patch family from the MIDI program.
-- **VGM-derived** uses YM2612 patches and follows imported PSG channels automatically.
-- **Hybrid** mixes the engine chosen on each pad.
+- **Original VGM** replays the imported register stream. **Channels** offers mute, solo, bus gain and loop markers.
+- **VGM Channel Solo** auditions one original chip channel. Choose a channel using **Play** in the inspector.
+- **VGM Authentic Performance** uses chip-register events and hardware envelopes on your pads.
+- **VGM Creative Performance** uses converted notes with editable instruments and software envelopes.
+- **Standard MIDI** follows MIDI bank/program information with an SF2 and uses the original internal voices otherwise.
+- **Custom SoundFont** sets a bank preset per assigned track.
+- **Mega Drive hardware** plays MIDI through YM2612 FM or SN76489 PSG.
+- **Hybrid** selects the sound engine independently on each pad.
 
-See the [instrument editor](INSTRUMENT_EDITOR.md) to audition or edit patches.
+Compare **Original VGM** and **Converted preview** after importing. Select **Mono output** to fold the stereo mix to both speakers. The peak and clip meters reflect the master mix. See [VGM import](VGM_IMPORT.md) and [DAC percussion](DAC_PERCUSSION.md).

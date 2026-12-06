@@ -1,5 +1,7 @@
 #include "core.hpp"
 #include "vgm.hpp"
+#include "vgm_audio.hpp"
+#include <cmath>
 #include <cctype>
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -25,15 +27,28 @@ std::string utf8Path(const std::filesystem::path& path) {
 }
 const char* actions[] = {"Pad 1","Pad 2","Pad 3","Pad 4","Pad 5","Pad 6","Pad 7","Pad 8",
     "Reset","Panic","Preview / stop","Next section","Next song","Mute selected"};
-const char* modes[]={"Standard MIDI","Custom SoundFont","Mega Drive hardware","VGM-derived","Hybrid"};
+const char* modes[]={"Standard MIDI","Custom SoundFont","Mega Drive hardware","VGM Creative Performance","Hybrid",
+    "Original VGM","VGM Channel Solo","VGM Authentic Performance"};
 const char* engines[]={"Standard","YM2612 FM","SN76489 PSG","SoundFont"};
 const char* presets[] = {"Drive FM","8-bit square","8-bit triangle","64 pulse","64 saw"};
 struct FileChoice { int operation; std::string path; };
 struct Preview { double time; Tone tone; };
+struct AudioGuard {
+    SDL_AudioStream* stream;
+    explicit AudioGuard(SDL_AudioStream* audio):stream(audio) {
+        if (stream && !SDL_LockAudioStream(stream)) throw std::runtime_error(SDL_GetError());
+    }
+    ~AudioGuard() { if (stream) SDL_UnlockAudioStream(stream); }
+};
 struct App {
     Settings settings;
     Sequencer sequencer;
     Synth synth;
+    std::shared_ptr<VgmProgram> native;
+    VgmAudio vgmAudio;
+    std::atomic<bool> mono{false};
+    std::atomic<float> leftPeak{0}, rightPeak{0};
+    std::atomic<uint64_t> clipped{0};
     Song song;
     std::string source, status = "Choose a pad or play its assigned key.";
     std::filesystem::path root;
@@ -53,20 +68,40 @@ struct App {
     SDL_Window* window = nullptr;
     bool mapping=false, help=false, dialogOpen=false, instrumentEditor=false;
     int editedInstrument=0, auditionPitch=60;
+    bool inspector=false;
+    int activeSolo=0;
     std::string vgmReport;
 
     static void SDLCALL audioCallback(void* data, SDL_AudioStream* stream, int bytes, int) {
-        auto& engine = static_cast<App*>(data)->synth;
-        std::array<float,256> buffer;
-        for (int remaining=bytes/int(sizeof(float)); remaining>0;) {
-            const auto frames = std::min(remaining,int(buffer.size()));
-            engine.render(buffer.data(),frames);
-            if (!SDL_PutAudioStreamData(stream,buffer.data(),frames*sizeof(float))) break;
-            remaining -= frames;
+        auto& app=*static_cast<App*>(data);
+        std::array<float,512> buffer;
+        const float master=app.synth.master.load(std::memory_order_relaxed);
+        const bool mono=app.mono.load(std::memory_order_relaxed);
+        float leftPeak=0,rightPeak=0;
+        uint64_t clipped=0;
+        app.vgmAudio.acceptHits();
+        for (int remaining=bytes/int(2*sizeof(float));remaining>0;) {
+            const int frames=std::min(remaining,int(buffer.size()/2));
+            app.synth.renderStereo(buffer.data(),frames);
+            for (int i=0;i<frames;++i) {
+                const auto native=app.vgmAudio.tick();
+                float left=(buffer[2*i]+native.left)*master, right=(buffer[2*i+1]+native.right)*master;
+                if (mono) left=right=(left+right)*0.5f;
+                leftPeak=std::max(leftPeak,std::abs(left));
+                rightPeak=std::max(rightPeak,std::abs(right));
+                clipped+=std::abs(left)>1 || std::abs(right)>1;
+                buffer[2*i]=std::clamp(left,-1.f,1.f);
+                buffer[2*i+1]=std::clamp(right,-1.f,1.f);
+            }
+            if (!SDL_PutAudioStreamData(stream,buffer.data(),frames*2*sizeof(float))) break;
+            remaining-=frames;
         }
+        app.leftPeak.store(leftPeak,std::memory_order_relaxed);
+        app.rightPeak.store(rightPeak,std::memory_order_relaxed);
+        app.clipped.fetch_add(clipped,std::memory_order_relaxed);
     }
     void openAudio(SDL_AudioDeviceID id) {
-        const SDL_AudioSpec spec{SDL_AUDIO_F32,1,48000};
+        const SDL_AudioSpec spec{SDL_AUDIO_F32,2,48000};
         auto* next = SDL_OpenAudioDeviceStream(id,&spec,audioCallback,this);
         if (!next) { status=SDL_GetError(); return; }
         if (audio) SDL_DestroyAudioStream(audio);
@@ -95,7 +130,32 @@ struct App {
             }
         } catch (const std::exception& e) { status=e.what(); }
     }
-    void stop() { preview.clear(); previewIndex=0; synth.panic(); }
+    void stop() {
+        preview.clear(); previewIndex=0;
+        const AudioGuard guard(audio);
+        vgmAudio.stop();
+        synth.panic();
+        if (audio) SDL_ClearAudioStream(audio);
+    }
+    void setNative(std::shared_ptr<VgmProgram> program) {
+        const AudioGuard guard(audio);
+        vgmAudio.setProgram(program.get());
+        native.swap(program);
+    }
+    bool originalPlaying() {
+        const AudioGuard guard(audio);
+        return vgmAudio.arrangement.active();
+    }
+    void playOriginal(bool solo,bool toggle=true) {
+        if (!native) return;
+        const auto wasPlaying=originalPlaying();
+        stop();
+        if (toggle && wasPlaying) return;
+        const AudioGuard guard(audio);
+        auto mix=settings.vgmMix;
+        if (solo) mix.solo=1u<<activeSolo;
+        vgmAudio.arrangement.start(*native,mix);
+    }
     static std::string extension(const std::string& file) {
         auto value=utf8Path(fromUtf8(file).extension());
         for (auto& c : value) c=char(std::tolower(static_cast<unsigned char>(c)));
@@ -112,7 +172,10 @@ struct App {
         auto analysis=readVgm(fromUtf8(path));
         auto next=bank;
         std::vector<int> ids;
-        for (const auto& i : analysis.instruments) ids.push_back(addInstrument(next,i));
+        for (const auto& i : analysis.instruments) {
+            const auto found=std::find_if(next.begin(),next.end(),[&](const Instrument& patch){return patch.patch==i.patch;});
+            ids.push_back(found!=next.end()?int(found-next.begin()):next.size()<256?addInstrument(next,i):-1);
+        }
         for (auto& track : analysis.song) {
             if (track.instrument>=0) track.instrument=ids.at(track.instrument);
             for (auto& step : track.steps) for (auto& note : step.notes)
@@ -121,7 +184,11 @@ struct App {
         bank=std::move(next);
         vgmReport=std::to_string(analysis.fmChannels)+" FM channels, "+std::to_string(analysis.psgChannels)+
             " PSG channels, "+std::to_string(analysis.instruments.size())+" patches, "+
-            std::to_string(analysis.dacWrites)+" DAC writes and "+std::to_string(analysis.ignoredCommands)+" skipped writes/stream commands.";
+            std::to_string(analysis.dacWrites)+" direct/cursor DAC instructions, "+
+            std::to_string(analysis.native->supported)+" supported commands, "+
+            std::to_string(analysis.ignoredCommands)+" unsupported commands and "+
+            std::to_string(analysis.native->samples.size())+" percussion candidates.";
+        if (analysis.clipLimitReached) vgmReport+=" The pad arrangement reached its note limit.";
         return analysis;
     }
     void swapFont(std::unique_ptr<SoundFont> font) {
@@ -143,10 +210,13 @@ struct App {
     void import(std::string path,InstrumentBank* sessionBank=nullptr) {
         const auto suffix=extension(path);
         const bool vgm=suffix==".vgm" || suffix==".vgz";
-        auto next=vgm?scanVgm(path,sessionBank?*sessionBank:settings.instruments).song:readMidi(fromUtf8(path));
-        if (next.empty()) throw std::runtime_error("This VGM has no convertible FM or PSG notes. "+vgmReport);
-        if (vgm) settings.mode=Mode::Vgm;
+        VgmImport imported;
+        if (vgm) imported=scanVgm(path,sessionBank?*sessionBank:settings.instruments);
+        auto next=vgm?std::move(imported.song):readMidi(fromUtf8(path));
         stop();
+        setNative(std::move(imported.native));
+        if (vgm) settings.mode=Mode::OriginalVgm;
+        else if (settings.mode>=Mode::OriginalVgm || settings.mode==Mode::Vgm) settings.mode=Mode::StandardMidi;
         song=std::move(next);
         source=std::move(path);
         if (std::find(songs.begin(),songs.end(),source)==songs.end()) songs.push_back(source);
@@ -154,6 +224,8 @@ struct App {
         for (int i=0; i<padCount; ++i) {
             auto& pad=settings.pads[i];
             pad.first=pad.last=0;
+            pad.sample=-1;
+            if (vgm) pad.drum=0;
             pad.track=i<int(song.size())?i:-1;
             if (vgm && pad.track>=0) {
                 const auto& track=song[pad.track];
@@ -178,6 +250,7 @@ struct App {
             case Mode::StandardMidi: return synth.font()?Engine::SoundFont:Engine::Legacy;
             case Mode::SoundFont: return Engine::SoundFont;
             case Mode::MegaDrive: return pad.engine==Engine::Psg?Engine::Psg:Engine::Ym2612;
+            case Mode::OriginalVgm: case Mode::VgmSolo: case Mode::VgmAuthentic:
             case Mode::Vgm: return track && track->engine==Engine::Psg?Engine::Psg:Engine::Ym2612;
             case Mode::Hybrid: return pad.engine;
         }
@@ -227,7 +300,15 @@ struct App {
         }
         return sound;
     }
-    void playPreview(int group) {
+    void playPreview(int group,bool forceConverted=false) {
+        if (native && !forceConverted && (settings.mode==Mode::OriginalVgm || settings.mode==Mode::VgmSolo || settings.mode==Mode::VgmAuthentic)) {
+            if (group>=0 && group<int(song.size())) {
+                const auto& track=song[group];
+                activeSolo=track.channel+(track.engine==Engine::Psg?6:0);
+                playOriginal(true,false);
+            } else playOriginal(settings.mode==Mode::VgmSolo);
+            return;
+        }
         const bool active=previewIndex<preview.size();
         stop();
         if (active && group<0) return;
@@ -243,21 +324,36 @@ struct App {
             if (preset.mute) continue;
             for (const auto& step : track.steps) for (const auto& note : step.notes) {
                 auto sound=tone(preset,note,&track);
+                if (native && note.vgmClip>=0) sound.pan=clipPan(note);
                 preview.push_back({note.start,sound});
             }
         }
         std::stable_sort(preview.begin(),preview.end(),[](const auto& a,const auto& b){return a.time<b.time;});
         previewStart=SDL_GetTicks();
     }
+    uint8_t clipPan(const Note& note) const {
+        const auto& clip=native->clips[note.vgmClip];
+        if (clip.channel<6) return clip.initial.fm[clip.channel/3][0xb4+clip.channel%3]&0xc0;
+        const auto ch=clip.channel-6;
+        return uint8_t(((clip.initial.psgPan>>(ch+4))&1)*128+((clip.initial.psgPan>>ch)&1)*64);
+    }
     void action(int index,int velocity) {
         if (index<0) return;
         if (index<padCount) {
             flash[index]=SDL_GetTicks();
             const auto& pad=settings.pads[index];
-            if (pad.drum && !pad.mute)
+            const bool authentic=native && settings.mode>=Mode::OriginalVgm;
+            if (native && pad.sample>=0 && !pad.mute) vgmAudio.trigger(pad.sample,pad.gain*(authentic && !pad.authenticVelocity?1.f:velocity/127.f),1,true);
+            if (pad.drum && !pad.mute && !authentic)
                 synth.play({pad.drum+4,60,pad.gain*velocity/127,0.24f,0.002f,0.08f,0.65f,0.05f});
             sequencer.advance(index,song,settings,[&](const Pad& current,const Note& note){
+                if (authentic && note.vgmClip>=0) {
+                    vgmAudio.trigger(note.vgmClip,current.gain*(current.authenticVelocity?velocity/127.f:1.f),
+                        current.authenticDuration?current.duration:1.f);
+                    return;
+                }
                 auto sound=tone(current,note,&song[current.track]);
+                if (native && note.vgmClip>=0) sound.pan=clipPan(note);
                 if (sound.engine==Engine::SoundFont) sound.velocity*=velocity/127.f;
                 else sound.gain*=velocity/127.f;
                 synth.play(sound);
@@ -337,6 +433,7 @@ struct App {
                 }
                 if (fileName.empty()) {
                     stop();
+                    setNative(nullptr);
                     song.clear();
                     source.clear();
                 } else {
@@ -407,6 +504,7 @@ struct App {
         while (previewIndex<preview.size() && preview[previewIndex].time<=elapsed)
             synth.play(preview[previewIndex++].tone);
         synth.master.store(settings.master,std::memory_order_relaxed);
+        mono.store(settings.mono,std::memory_order_relaxed);
     }
     void devices() {
         const auto now=SDL_GetTicks();
@@ -513,7 +611,24 @@ struct App {
         if (selectedEngine==Engine::Ym2612) instrumentCombo("FM instrument",p.instrument,group && group->instrument>=0?"Follow VGM patches":"Auto (MIDI program)");
         if (selectedEngine==Engine::SoundFont && settings.mode!=Mode::StandardMidi) fontCombo(p.fontPreset);
         const char* percussion[]={"None","Kick","Snare","Hat"};
-        ImGui::Combo("Drum layer",&p.drum,percussion,4);
+        if (!native || settings.mode<Mode::OriginalVgm) ImGui::Combo("Drum layer",&p.drum,percussion,4);
+        if (native && !native->samples.empty()) {
+            const auto label=p.sample>=0 && p.sample<int(native->samples.size())?"Sample "+std::to_string(p.sample+1):"None";
+            if (ImGui::BeginCombo("DAC percussion",label.c_str())) {
+                if (ImGui::Selectable("None",p.sample<0)) p.sample=-1;
+                for (int i=0;i<int(native->samples.size());++i) {
+                    const auto& sample=native->samples[i];
+                    const auto name="Sample "+std::to_string(i+1)+" ("+std::to_string(sample.rate)+" Hz)";
+                    if (ImGui::Selectable(name.c_str(),p.sample==i)) p.sample=i;
+                }
+                ImGui::EndCombo();
+            }
+            if (p.sample>=0 && ImGui::Button("Audition DAC sample")) vgmAudio.trigger(p.sample,p.gain,1,true);
+        }
+        if (native && settings.mode>=Mode::OriginalVgm) {
+            ImGui::Checkbox("Use hit velocity",&p.authenticVelocity);
+            ImGui::Checkbox("Override original note length",&p.authenticDuration);
+        }
         ImGui::SliderFloat("Pad gain",&p.gain,0,1);
         ImGui::SliderInt("Transpose",&p.transpose,-48,48,"%d semitones");
         ImGui::SliderFloat("Note duration",&p.duration,.1f,4,"%.2fx");
@@ -624,6 +739,77 @@ struct App {
         }
         ImGui::End();
     }
+    void channelInspector() {
+        if (!inspector || !native) return;
+        VgmStatus snapshot;
+        { const AudioGuard guard(audio); snapshot=vgmAudio.arrangement.status(); }
+        ImGui::SetNextWindowSize(ImVec2(795,630),ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("VGM channels",&inspector)) {
+            auto& mix=settings.vgmMix;
+            bool changed=ImGui::Checkbox("Loop original markers",&mix.loop);
+            if (native->invalidLoop) ImGui::TextUnformatted("The file has an invalid loop marker.");
+            ImGui::TextWrapped("%s",vgmReport.c_str());
+            ImGui::Text("YM2612 %u Hz  |  PSG %u Hz  |  %.2f s",native->fmClock,native->psgClock,snapshot.position/44100.0);
+            ImGui::Text("DAC replayed %llu  |  disabled %llu  |  dropped %llu",
+                static_cast<unsigned long long>(snapshot.dacReplayed),static_cast<unsigned long long>(snapshot.dacDisabled),
+                static_cast<unsigned long long>(snapshot.dacDropped));
+            if (native->dualFm || native->dualPsg || native->unsupportedHeaders || native->unsupported[0x90])
+                ImGui::TextWrapped("The log declares additional chips, variants or stream targets outside this renderer.");
+            if (ImGui::TreeNode("Unsupported command breakdown")) {
+                for (unsigned i=0;i<native->unsupported.size();++i) if (native->unsupported[i])
+                    ImGui::Text("0x%02X  %llu",i,static_cast<unsigned long long>(native->unsupported[i]));
+                ImGui::TreePop();
+            }
+            changed|=ImGui::SliderFloat("FM bus",&mix.fm,0,2);
+            changed|=ImGui::SliderFloat("PSG bus",&mix.psg,0,2);
+            changed|=ImGui::SliderFloat("DAC bus",&mix.dac,0,2);
+            if (ImGui::BeginTable("chips",7,ImGuiTableFlags_RowBg)) {
+                for (const auto* label : {"Channel","Activity","Pitch / level","Patch / pan","Gain","Mute / Solo","Preview"})
+                    ImGui::TableSetupColumn(label);
+                ImGui::TableHeadersRow();
+                for (unsigned i=0;i<vgmChannels;++i) {
+                    ImGui::PushID(int(i));
+                    ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::TextUnformatted(vgmLabels[i]);
+                    const auto& state=snapshot.channels[i];
+                    ImGui::TableNextColumn(); ImGui::TextUnformatted(state.active?"Active":"Idle");
+                    ImGui::TableNextColumn();
+                    if (i==vgmDacChannel) ImGui::Text("PCM %u",state.frequency);
+                    else ImGui::Text("%.0f Hz",state.hz);
+                    ImGui::TextDisabled("%.0f%%",state.level*100);
+                    ImGui::TableNextColumn();
+                    if (i<6) {
+                        const auto patch=std::find_if(settings.instruments.begin(),settings.instruments.end(),
+                            [&](const Instrument& item){return item.patch==state.patch;});
+                        if (state.active && patch!=settings.instruments.end()) ImGui::TextUnformatted(patch->name.c_str());
+                        else ImGui::Text("Alg %u / FB %u",state.algorithm,state.feedback);
+                    }
+                    ImGui::TextUnformatted(state.pan==0xc0?"L + R":state.pan&128?"L":state.pan&64?"R":"—");
+                    ImGui::TableNextColumn();
+                    ImGui::SetNextItemWidth(-1); changed|=ImGui::SliderFloat("##gain",&mix.gain[i],0,2,"%.2f");
+                    const unsigned bit=1u<<i;
+                    bool mute=(mix.mute&bit)!=0, solo=(mix.solo&bit)!=0;
+                    ImGui::TableNextColumn();
+                    if (ImGui::Checkbox("M",&mute)) { mix.mute^=bit; changed=true; }
+                    ImGui::SameLine();
+                    if (ImGui::Checkbox("S",&solo)) { mix.solo^=bit; changed=true; }
+                    ImGui::TableNextColumn();
+                    if (ImGui::SmallButton("Play")) { activeSolo=int(i); settings.mode=Mode::VgmSolo; playOriginal(true,false); }
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+            ImGui::Text("Peaks L %.3f / R %.3f   |   Clipped %llu",leftPeak.load(),rightPeak.load(),
+                static_cast<unsigned long long>(clipped.load()));
+            if (ImGui::Button("Reset clipping count")) clipped.store(0);
+            if (changed) {
+                const AudioGuard guard(audio);
+                auto currentMix=mix;
+                if (settings.mode==Mode::VgmSolo && !mix.solo) currentMix.solo=1u<<activeSolo;
+                vgmAudio.arrangement.setMix(currentMix);
+            }
+        }
+        ImGui::End();
+    }
     void mappings() {
         if (!mapping) return;
         if (ImGui::Begin("Controls",&mapping)) {
@@ -686,11 +872,23 @@ struct App {
             }
             ImGui::EndCombo();
         }
-        if (ImGui::Button(previewIndex<preview.size()?"Stop preview":"Preview arrangement")) playPreview(-1);
+        const bool nativePreview=originalPlaying();
+        if (ImGui::Button(previewIndex<preview.size() || nativePreview?"Stop preview":"Preview arrangement")) {
+            if (previewIndex<preview.size() || nativePreview) stop();
+            else playPreview(-1);
+        }
+        if (native) {
+            ImGui::SameLine(); if (ImGui::Button("Original VGM")) playOriginal(false,false);
+            ImGui::SameLine(); if (ImGui::Button("Converted preview")) playPreview(-1,true);
+            ImGui::SameLine(); if (ImGui::Button("Channels")) inspector=true;
+        }
         ImGui::SameLine(); if (ImGui::Button("Reset")) sequencer.reset();
         ImGui::SameLine(); if (ImGui::Button("Panic")) stop();
         ImGui::SameLine(); if (ImGui::Checkbox("Synchronise pads",&settings.sync)) sequencer.reset();
         ImGui::SliderFloat("Master gain",&settings.master,0,1);
+        ImGui::Checkbox("Mono output",&settings.mono);
+        ImGui::SameLine(); ImGui::TextDisabled("L %.2f / R %.2f   Clips %llu",leftPeak.load(),rightPeak.load(),
+            static_cast<unsigned long long>(clipped.load()));
         devices();
         ImGui::SeparatorText("Performance");
         pads();
@@ -700,6 +898,7 @@ struct App {
         ImGui::End();
         mappings();
         instruments();
+        channelInspector();
         if (help) {
             if (ImGui::Begin("DrumDrive Help",&help)) {
                 ImGui::TextWrapped("Strike a MIDI pad, click a virtual pad, or press its key. Each hit plays the next chord or note. Select Edit under a pad to choose its track, loop range and sound.");
@@ -724,6 +923,7 @@ int main(int argc,char** argv) {
         SDL_SetHint(SDL_HINT_AUDIO_DRIVER,"dummy");
         SDL_SetHint(SDL_HINT_RENDER_DRIVER,"software");
     }
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS,"1");
     if (!SDL_Init(SDL_INIT_VIDEO|SDL_INIT_AUDIO)) return 1;
     App app;
     const auto* base=SDL_GetBasePath();
@@ -769,9 +969,16 @@ int main(int argc,char** argv) {
             for (const auto* name : {"original.vgm","original.vgz"}) {
                 const auto path=utf8Path(directory/name);
                 app.file({0,path});
-                if (app.source!=path || app.song.size()!=2 || app.settings.mode!=Mode::Vgm) exitCode=1;
+                if (app.source!=path || app.song.size()!=2 || app.settings.mode!=Mode::OriginalVgm) exitCode=1;
             }
             if (!app.synth.font()) exitCode=1;
+            app.playPreview(-1);
+            if (!app.originalPlaying()) exitCode=1;
+            app.stop();
+            app.settings.mode=Mode::VgmAuthentic;
+            app.action(0,90);
+            if (app.sequencer.position(0,false)!=1) exitCode=1;
+            app.stop();
             app.settings.mode=Mode::Hybrid;
             app.settings.pads[1].engine=Engine::SoundFont;
             app.playPreview(-1);

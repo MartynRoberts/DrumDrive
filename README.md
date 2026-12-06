@@ -1,6 +1,6 @@
 # DrumDrive
 
-DrumDrive is an offline MIDI performance instrument. Advance a melody, bassline or chord sequence by striking a drum pad, pressing a keyboard key or clicking a virtual pad. Layer original synthesized percussion with YM2612 FM, SN76489 PSG, classic software voices and your own SF2 instruments. Extract and audition FM patches from local VGM/VGZ files, and play converted chip notes with the same hit-driven controls.
+DrumDrive is an offline MIDI performance instrument. Advance a melody, bassline or chord sequence by striking a drum pad, pressing a keyboard key or clicking a virtual pad. Layer original synthesized percussion with YM2612 FM, SN76489 PSG, classic software voices and your own SF2 instruments. Play original YM2612, PSG and DAC instructions from local VGM/VGZ files in stereo. Isolate hardware channels, audition extracted PCM or play register-based hits on the pads.
 
 ![DrumDrive performance interface with the lead pad active](docs/performance.png)
 
@@ -16,6 +16,6 @@ DrumDrive is an offline MIDI performance instrument. Advance a melody, bassline 
 
 [User guide](docs/USER_GUIDE.md) · [Keyboard controls](docs/KEYBOARD_CONTROLS.md) · [MIDI setup](docs/MIDI_SETUP.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
-See [FM synthesis](docs/FM_SYNTHESIS.md), [SoundFonts](docs/SOUNDFONTS.md), [VGM import](docs/VGM_IMPORT.md) and the [instrument editor](docs/INSTRUMENT_EDITOR.md).
+See [FM synthesis](docs/FM_SYNTHESIS.md), [SoundFonts](docs/SOUNDFONTS.md), [VGM import](docs/VGM_IMPORT.md) the [instrument editor](docs/INSTRUMENT_EDITOR.md), and the [audio comparison results](docs/AUDIO_VALIDATION.md).
 
 DrumDrive is free software licensed under MIT. It runs offline without accounts or telemetry.

@@ -6,3 +6,6 @@ The original Night Circuit and Blue Shift Standard MIDI Files and synthesized pr
 
 
 The retro engine uses ymfm by Aaron Giles under BSD-3-Clause, TinySoundFont by Bernhard Schelling based on Steve Folta's SFZero under MIT, and miniz by Rich Geldreich, Tenacious Software, RAD Game Tools and Valve under MIT. Their licence texts are included in release archives. Generated SF2, MIDI and VGM/VGZ test data are original and covered by the project MIT licence.
+
+
+Original VGM diagnostic fixtures come from tools/generate-native-vgm-fixture.cjs and are covered by DrumDrive's MIT licence. The native FM is implemented with the existing BSD-3-Clause ymfm core and its protected per-channel output interface. The independently built libvgm comparison executable and reference media are excluded from distributed builds.

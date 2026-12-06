@@ -153,6 +153,13 @@ int main(int argc,char** argv) {
         sf.preset=0;
         synth.play(sf);
         check(signal()>.01f,"SoundFont audio output");
+        std::array<float,512> stereo{};
+        synth.renderStereo(stereo.data(),256);
+        double left=0,right=0;
+        for (unsigned i=0;i<stereo.size();i+=2) {
+            left+=stereo[i]*stereo[i]; right+=stereo[i+1]*stereo[i+1];
+        }
+        check(left>0.001 && right<left*.01,"SoundFont stereo pan");
         synth.play(fm);
         check(signal()>.01f,"hybrid playback");
         synth.panic();

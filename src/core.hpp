@@ -1,5 +1,6 @@
 #pragma once
 #include "instruments.hpp"
+#include "vgm_playback.hpp"
 #include <algorithm>
 #include <memory>
 #include <array>
@@ -10,7 +11,7 @@
 #include <vector>
 
 namespace dd {
-struct Note { double start, duration; int pitch, velocity; int program=0, bank=0; Expression expression; int instrument=-1, psgNoise=-1; };
+struct Note { double start, duration; int pitch, velocity; int program=0, bank=0; Expression expression; int instrument=-1, psgNoise=-1, vgmClip=-1; };
 struct Step { double time; std::vector<Note> notes; };
 struct Track { std::string name; int channel; std::vector<Step> steps; Engine engine=Engine::Legacy; int instrument=-1; };
 using Song = std::vector<Track>;
@@ -28,7 +29,8 @@ struct Pad {
     float gain = 0.7f, duration = 1, attack = 0.004f, decay = 0.12f, sustain = 0.55f, release = 0.09f;
     bool mute = false, loop = true;
     Engine engine=Engine::Legacy;
-    int instrument=-1, fontPreset=-1;
+    int instrument=-1, fontPreset=-1, sample=-1;
+    bool authenticVelocity=false, authenticDuration=false;
 };
 struct Settings {
     std::array<Pad, padCount> pads;
@@ -40,6 +42,8 @@ struct Settings {
     std::string soundFont;
     int selected = 0, columns = 4;
     float master = 0.65f;
+    bool mono=false;
+    VgmMix vgmMix;
     Settings() { midi.fill(-1); }
 };
 void save(const std::filesystem::path&, const Settings&, const std::string& song, bool profile);
@@ -79,6 +83,7 @@ struct Tone {
     Expression expression;
     int preset=-1, psgNoise=-1;
     float velocity=1;
+    uint8_t pan=0xc0;
 };
 class SoundFont {
     struct Data;
@@ -105,6 +110,7 @@ class Synth {
     struct Request { Tone tone; unsigned generation; };
     std::array<Request,512> queue{};
     std::atomic<unsigned> head{0}, tail{0}, generation{0};
+    void renderOutput(float* output,int frames,bool stereo);
     unsigned seenGeneration = 0, nextVoice = 0, nextFm = 0, noise = 6251;
 public:
     Synth();
@@ -116,5 +122,6 @@ public:
     void play(Tone tone);
     void panic();
     void render(float* output, int frames);
+    void renderStereo(float* interleaved,int frames);
 };
 }

@@ -1,4 +1,4 @@
-﻿const fs = require("node:fs");
+const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
 
@@ -48,9 +48,9 @@ const sf2 = chunk("RIFF", Buffer.from("sfbk"),
     chunk("pmod", Buffer.alloc(10)),
     chunk("pgen", u16(41), u16(0), Buffer.alloc(4)),
     chunk("inst", name("Sine test instrument"), u16(0), name("EOI"), u16(1)),
-    chunk("ibag", u16(0), u16(0), u16(2), u16(0)),
+    chunk("ibag", u16(0), u16(0), u16(3), u16(0)),
     chunk("imod", Buffer.alloc(10)),
-    chunk("igen", u16(54), u16(1), u16(53), u16(0), Buffer.alloc(4)),
+    chunk("igen", u16(17), u16(-500), u16(54), u16(1), u16(53), u16(0), Buffer.alloc(4)),
     chunk("shdr", sample, name("EOS"), Buffer.alloc(26)),
   ),
 );

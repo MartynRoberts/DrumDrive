@@ -1,13 +1,9 @@
-# VGM and VGZ import
+﻿# VGM and VGZ import
 
-Open **Instruments → Extract VGM patches** to scan a local .vgm or .vgz and add its distinct YM2612 patches to the instrument bank. Audition a patch in the editor or select it on a pad playing an imported MIDI track. Use **Import song** on the main window to open MIDI, VGM or VGZ from the same picker. VGM and VGZ files open as hit-driven songs using the supported chip activity. You can also drop them onto the main window or choose **Open VGM as song** in Instruments.
+Choose **Import song** or drop a local .vgm or .vgz file onto DrumDrive. **Preview arrangement** starts Original VGM on a newly imported file. Use **Converted preview** to compare the hit-driven arrangement. The **Channels** window shows the mixer, DAC accounting and unsupported commands, and its **Play** buttons audition original chip channels.
 
-The report counts activity on the six YM2612 FM channels and four SN76489 tone/noise channels. VGM waits use the log's 44.1 kHz timebase. YM2612 key writes delimit notes and capture the current operator registers, algorithm, feedback and LFO settings. YM2612 frequency writes within a note become pitch changes. PSG notes are inferred from attenuation and tone/noise latches, so a continuous tone can become one note with pitch changes. Register changes that do not map to notes or pitch are not replayed. **Follow VGM patches** uses the patch captured for each FM note. The resulting song uses the same preview, pad assignment and loop controls as MIDI.
+For live pads, choose **VGM Authentic Performance** to trigger register snapshots and their subsequent writes, or **VGM Creative Performance** to edit converted instruments, envelopes and drum layers. In **Instruments**, use **Extract VGM patches** to add captured FM patches to the local instrument bank for use in MIDI or creative performance.
 
-The importer unpacks a single gzip member, validates its size and CRC, and limits compressed and uncompressed inputs to 64 MiB. It analyses the first YM2612 and PSG chip, ignores playback loops, and skips recognised commands for other chips. Some logs contain unsupported commands or no convertible notes.
+Inputs may be uncompressed VGM or single-member gzip VGZ up to 64 MiB. Native playback targets the primary YM2612 and SN76489. A valid original loop point is available when **Loop original markers** is enabled.
 
-## DAC percussion
-
-The YM2612 core can render an enabled channel-six DAC and accepts direct 8-bit register writes. VGM logs can deliver bytes directly, through PCM data banks and cursor commands, or through timed stream opcodes. DrumDrive identifies DAC writes but does not reconstruct those sample streams or map them to pads. Use a user-supplied percussion SoundFont in Hybrid mode when you need sampled percussion. No extracted samples are bundled.
-
-The conversion approximates musical events. Compare with a lawfully obtained reference for critical work. Only import and redistribute material you are permitted to use.
+See [native playback](VGM_PLAYBACK_ENGINE.md), [DAC percussion](DAC_PERCUSSION.md) and [audio validation](AUDIO_VALIDATION.md) for coverage and limitations.
