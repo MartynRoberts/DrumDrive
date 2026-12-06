@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Fixed a Linux link failure in the native YM2612 channel output taps.
+
 ## 0.3.0
 
 - Added native VGM/VGZ register playback, original loop points and YM2612 DAC banks, seeks and streams.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(DrumDrive VERSION 0.3.0 LANGUAGES C CXX)
+project(DrumDrive VERSION 0.3.1 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 option(DRUMDRIVE_DESKTOP "Build the desktop application" ON)
@@ -16,6 +16,10 @@ target_include_directories(drumdrive_inflate PUBLIC "${miniz_SOURCE_DIR}" "${CMA
 target_compile_definitions(drumdrive_inflate PUBLIC MINIZ_NO_ARCHIVE_APIS MINIZ_NO_ZLIB_APIS MINIZ_NO_STDIO)
 add_library(drumdrive_core src/core.cpp src/instruments.cpp src/retro.cpp src/vgm.cpp src/vgm_decode.cpp src/vgm_playback.cpp src/vgm_wav.cpp
     ${ymfm_SOURCE_DIR}/src/ymfm_opn.cpp ${ymfm_SOURCE_DIR}/src/ymfm_ssg.cpp ${ymfm_SOURCE_DIR}/src/ymfm_adpcm.cpp)
+# The channel taps call ymfm's FM templates, which are defined in ymfm_opn.cpp.
+set_source_files_properties("${ymfm_SOURCE_DIR}/src/ymfm_opn.cpp" src/vgm_playback.cpp
+    PROPERTIES UNITY_GROUP ymfm_native)
+set_target_properties(drumdrive_core PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)
 target_include_directories(drumdrive_core PRIVATE ${ymfm_SOURCE_DIR}/src ${tsf_SOURCE_DIR})
 target_link_libraries(drumdrive_core PRIVATE drumdrive_inflate)
 target_include_directories(drumdrive_core PUBLIC src)
