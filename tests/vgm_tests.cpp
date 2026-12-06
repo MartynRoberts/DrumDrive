@@ -1,4 +1,4 @@
-﻿#include "vgm.hpp"
+#include "vgm.hpp"
 #include "vgm_audio.hpp"
 #include <chrono>
 #include <cmath>
@@ -33,7 +33,11 @@ int main(int argc,char** argv) {
         check(program.fmClock==8000000 && program.psgClock==4000000,"header chip clocks");
         check(packed.native->events.size()==program.events.size(),"VGZ event tape");
         check(program.unsupported[0x51]==1,"unsupported chip write diagnostic");
-        check(program.banks[0].blocks.size()==2,"PCM block boundaries");
+        check(program.banks[0].blocks.size()==3,"PCM block boundaries");
+        const auto& bytes=program.banks[0].bytes;
+        check(bytes.size()==260 && bytes[256]==1 && bytes[259]==4,"compressed YM2612 bank decode");
+        check(program.samples.size()>=2 && std::any_of(program.samples.begin(),program.samples.end(), [&] (const dd::VgmSample& item) { return item.bytes.front()==bytes[255] && item.bytes.size()==64; }),
+            "extract reverse strided DAC fast stream");
         check(!program.samples.empty(),"DAC sample extraction");
 
         dd::VgmPlayer player;

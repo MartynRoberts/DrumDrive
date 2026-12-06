@@ -1,4 +1,5 @@
-﻿#pragma once
+#pragma once
+#include "instruments.hpp"
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -37,7 +38,7 @@ struct VgmVoiceState {
     std::array<uint8_t,6> keys{};
     std::array<uint16_t,3> period{};
     std::array<uint8_t,4> attenuation{15,15,15,15};
-    uint8_t noise=0, psgPan=255, dac=128;
+    uint8_t noise=0, psgPan=255, psgLatch=0, dac=128;
 };
 struct VgmClip {
     VgmVoiceState initial;
@@ -72,6 +73,7 @@ struct VgmChannelState {
     uint16_t frequency=0;
     uint8_t keyMask=0, algorithm=0, feedback=0, pan=0;
     bool active=false;
+    FmPatch patch;
 };
 struct VgmStatus {
     uint64_t dacReplayed=0, dacDropped=0, dacDisabled=0;

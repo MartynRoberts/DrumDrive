@@ -52,7 +52,6 @@ struct Parser {
     std::map<int,Track> tracks;
     uint64_t time=0;
     unsigned fmClock=7670454, psgClock=3579545, dacWrites=0, notes=0, activeEvent=0;
-    int latch=0;
     bool dac=false;
     VgmImport result;
 
@@ -102,7 +101,8 @@ struct Parser {
         auto& gate=gates[channel];
         if (!gate.open) return;
         gate.open=false;
-        if (++notes>250000) throw std::runtime_error("VGM exceeds 250,000 notes");
+        if (notes>=250000) { result.clipLimitReached=true; return; }
+        ++notes;
         auto& track=tracks[channel];
         if (track.steps.empty() && channel<6) track.instrument=gate.instrument;
         track.channel=channel<6?channel:channel-6;
@@ -134,7 +134,8 @@ struct Parser {
         if (address>=0xa0 && address<=0xa2) bend(port*3+int(address-0xa0),fmPitch(port*3+int(address-0xa0)));
     }
     void psg(unsigned value) {
-        if (value&128) latch=(value>>4)&7;
+        if (value&128) registers.psgLatch=(value>>4)&7;
+        const auto latch=registers.psgLatch;
         const int channel=latch/2, index=channel+6;
         seen[index]=true;
         if (latch&1) {

@@ -1,4 +1,4 @@
-﻿const fs = require("node:fs");
+const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
 
@@ -21,6 +21,8 @@ header[0x2a] = 16;
 const pcm = Array.from({ length: 128 }, (_, i) => 128 + Math.round(95 * Math.sin(i * Math.PI / 8)));
 block(pcm);
 block(pcm.slice().reverse());
+const compressed = [0, ...le(4, 4), 8, 4, 0, 0, 0, 0x12, 0x34];
+command(0x67, 0x66, 0x40, ...le(compressed.length, 4), ...compressed);
 fm(0xb6, 0x40, 1);
 fm(0x2a, 64);
 fm(0x2b, 0x80);

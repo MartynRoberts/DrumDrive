@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Added native VGM/VGZ register playback, original loop points and YM2612 DAC banks, seeks and streams.
+- Added stereo mixing, SoundFont stereo, mono output, clipping meters, channel mute, solo, gain and preview.
+- Added authentic register-based pad performance, local DAC sample extraction, and a stereo WAV diagnostic renderer.
+- Added session version 3 with mixer and per-pad audition options. Older sessions and mappings remain readable.
+
 ## 0.2.1
 
 - The main Import song picker opens MIDI, VGM and VGZ files.

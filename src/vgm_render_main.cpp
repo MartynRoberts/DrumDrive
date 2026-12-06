@@ -18,7 +18,10 @@ int main(int argc,char** argv) {
             return result;
         };
         auto path=[](std::string_view s){ return std::filesystem::path(std::u8string(s.begin(),s.end())); };
-        const auto program=dd::decodeVgm(dd::readVgmBytes(path(argv[1])),false);
+        const auto input=path(argv[1]), output=path(argv[2]);
+        if (std::filesystem::exists(output) && std::filesystem::equivalent(input,output))
+            throw std::runtime_error("WAV output must be a different file from the VGM input");
+        const auto program=dd::decodeVgm(dd::readVgmBytes(input),false);
         dd::VgmMix mix;
         const auto loops=argc>3?unsignedArg(argv[3]):0;
         if (argc>4) {
@@ -26,7 +29,7 @@ int main(int argc,char** argv) {
             if (channel<1 || channel>dd::vgmChannels) throw std::runtime_error("Solo channel must be between 1 and 11");
             mix.solo=1u<<(channel-1);
         }
-        const auto report=dd::renderVgmWav(program,path(argv[2]),loops,mix);
+        const auto report=dd::renderVgmWav(program,output,loops,mix);
         const auto& playback=report.playback;
         std::cout<<"Frames "<<report.frames<<" | Peak L "<<report.leftPeak<<" R "<<report.rightPeak
                  <<" | Clipped frames "<<report.clipped<<" | DAC replayed "<<playback.dacReplayed

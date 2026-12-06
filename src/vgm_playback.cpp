@@ -36,7 +36,7 @@ struct Psg {
     std::array<unsigned,4> counter{};
     std::array<bool,4> high{};
     std::array<float,16> volume{};
-    unsigned latch=0, lfsr=0, width=16, feedback=9, divider=16, phase=0;
+    unsigned lfsr=0, width=16, feedback=9, divider=16, phase=0;
     unsigned clock=0;
     uint8_t flags=0;
     Psg() {
@@ -44,7 +44,7 @@ struct Psg {
     }
     void reset(const VgmProgram& p) {
         counter.fill(0); high.fill(false);
-        latch=phase=0;
+        phase=0;
         width=p.psgWidth; feedback=p.psgFeedback;
         clock=p.psgClock; flags=p.psgFlags;
         divider=flags&8?2:16;
@@ -55,7 +55,8 @@ struct Psg {
         return value?value:((flags&1)?1024:1);
     }
     void write(VgmVoiceState& v,uint8_t data) {
-        if (data&128) latch=(data>>4)&7;
+        if (data&128) v.psgLatch=(data>>4)&7;
+        const auto latch=v.psgLatch;
         const auto channel=latch/2;
         if (latch&1) v.attenuation[channel]=data&15;
         else if (channel==3) {
@@ -118,6 +119,7 @@ struct VgmPlayer::State {
     uint32_t event=0, cursor=0, sample=0, end=0, fmPhase=0,fmRate=0, fraction=0;
     Stereo from{}, to{};
     bool playing=false, clip=false, primed=false;
+    unsigned clipChannel=0, releaseFrames=0;
     double position=0, scale=1;
 
     void reset(const VgmProgram& p,const VgmMix& next) {
@@ -127,7 +129,7 @@ struct VgmPlayer::State {
         event=cursor=sample=fmPhase=fraction=0;
         from=to={};
         position=0; scale=1;
-        playing=p.length>0; clip=primed=false;
+        playing=p.length>0; clip=primed=false; releaseFrames=0;
         fm.reset(); psg.reset(p);
         fmRate=fm.sample_rate(p.fmClock);
         for (auto& port : regs.fm) port[0xb4]=port[0xb5]=port[0xb6]=0xc0;
@@ -271,6 +273,10 @@ struct VgmPlayer::State {
     Stereo step() {
         if (!playing) return {};
         const auto target=clip?uint32_t(position):sample;
+        if (clip && target>=end && clipChannel<6) {
+            if (!releaseFrames) writeFm(0,0x28,uint8_t(clipChannel%3|(clipChannel>=3?4:0)));
+            if (releaseFrames++<vgmSampleRate/5) return renderChips();
+        }
         if (target>=end) {
             if (!clip) {
                 while (event<program->events.size() && program->events[event].sample==end)
@@ -301,6 +307,7 @@ void VgmPlayer::startClip(const VgmProgram& p,const VgmClip& clip,float duration
     auto& s=*state;
     s.reset(p,mix);
     s.clip=true;
+    s.clipChannel=clip.channel;
     s.scale=std::clamp(durationScale,.1f,4.f);
     s.position=clip.begin;
     s.event=clip.firstEvent;
@@ -359,6 +366,12 @@ VgmStatus VgmPlayer::status() const {
         result.channels[i]={float(std::ldexp(fnum*double(s.program->fmClock)/(144.0*2097152),block)),
             float(127-tl)/127,uint16_t(fnum),r.keys[i],uint8_t(regs[0xb0+c]&7),uint8_t(regs[0xb0+c]>>3&7),
             uint8_t(regs[0xb4+c]&0xc0),s.playing && r.keys[i]!=0 && (i!=5 || !(r.fm[0][0x2b]&128))};
+        auto& patch=result.channels[i].patch;
+        patch.algorithmFeedback=regs[0xb0+c]&63;
+        patch.modulation=regs[0xb4+c]&0x37;
+        patch.lfo=r.fm[0][0x22]&15;
+        for (unsigned op=0;op<4;++op) for (unsigned field=0;field<7;++field)
+            patch.operators[op][field]=regs[0x30+field*16+4*op+c];
     }
     for (unsigned i=0;i<4;++i) {
         const unsigned period=i==3?((r.noise&3)==3?s.psg.period(r,2):16u<<(r.noise&3)):s.psg.period(r,i);

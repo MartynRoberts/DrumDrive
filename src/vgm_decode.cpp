@@ -1,6 +1,7 @@
 #include "vgm_playback.hpp"
 #include <algorithm>
 #include <limits>
+#include <span>
 #include <stdexcept>
 
 namespace dd {
@@ -22,6 +23,37 @@ struct Reader {
         return start;
     }
 };
+struct PcmTable {
+    unsigned bits=0;
+    std::span<const uint8_t> values;
+};
+bool unpackPcm(Reader input,VgmBank& bank,const std::array<PcmTable,4>& tables,std::size_t& total) {
+    const auto type=input.read(1), size=input.read(4), decoded=input.read(1), bits=input.read(1), sub=input.read(1);
+    const auto bias=input.read(2);
+    if (decoded!=8 || !bits || bits>8 || type>1 || (type==0 && sub>2)) return false;
+    if (size>64*1024*1024-total || uint64_t(size)*bits>8ull*(input.end-input.at))
+        throw std::runtime_error("Invalid compressed PCM dimensions");
+    const auto& table=tables[type==1?3:sub];
+    if ((type==1 || sub==2) && (table.bits!=bits || table.values.empty())) return false;
+    VgmBytes samples(size);
+    unsigned accumulator=bias;
+    const auto start=input.at;
+    uint64_t cursor=0;
+    for (auto& sample : samples) {
+        unsigned code=0;
+        for (unsigned i=0;i<bits;++i,++cursor)
+            code=(code<<1)|((input.bytes[start+cursor/8]>>(7-cursor%8))&1);
+        if (type==1 || sub==2) {
+            if (code>=table.values.size()) throw std::runtime_error("Invalid PCM table index");
+            accumulator=type==1?accumulator+table.values[code]:table.values[code];
+        } else accumulator=(code<<(sub==1?8-bits:0))+bias;
+        sample=uint8_t(accumulator);
+    }
+    bank.blocks.push_back({uint32_t(bank.bytes.size()),size});
+    bank.bytes.insert(bank.bytes.end(),samples.begin(),samples.end());
+    total+=size;
+    return true;
+}
 }
 VgmProgram decodeVgm(const VgmBytes& bytes,bool extract) {
     const auto field=[&](std::size_t at,unsigned size){return Reader{bytes,at,bytes.size()}.read(size);};
@@ -33,6 +65,8 @@ VgmProgram decodeVgm(const VgmBytes& bytes,bool extract) {
     if (start<0x40 || start>=end || end>bytes.size()) throw std::runtime_error("Invalid VGM offsets");
     Reader in{bytes,start,end};
     VgmProgram result;
+    std::array<PcmTable,4> pcmTables{};
+    std::size_t pcmSize=0;
     const auto fm=version>=0x110?field(0x2c,4):0;
     const auto psg=field(0xc,4);
     result.fmClock=fm&0x3fffffff;
@@ -92,12 +126,28 @@ VgmProgram decodeVgm(const VgmBytes& bytes,bool extract) {
                 if (read()!=0x66) throw std::runtime_error("Invalid VGM data block");
                 const auto bank=read(), length=read(4)&0x7fffffff;
                 const auto offset=in.skip(length);
-                if (bank>=result.banks.size()) { ++result.unsupported[cmd]; --result.supported; break; }
-                auto& dest=result.banks[bank];
-                const auto address=uint32_t(dest.bytes.size());
-                dest.blocks.push_back({address,length});
-                dest.bytes.insert(dest.bytes.end(),bytes.begin()+offset,bytes.begin()+offset+length);
-                event(VgmOp::Bank,bank,0,0,address+length,uint32_t(dest.blocks.size()));
+                Reader block{bytes,offset,offset+length};
+                if (bank==0x7f) {
+                    const auto type=block.read(1), sub=block.read(1), decoded=block.read(1), bits=block.read(1);
+                    const auto entries=block.read(2);
+                    if (decoded==8 && (type==1 || (type==0 && sub<=2))) {
+                        const auto values=block.skip(entries);
+                        pcmTables[type==1?3:sub]={bits,{bytes.data()+values,entries}};
+                    } else { ++result.unsupported[cmd]; --result.supported; }
+                    break;
+                }
+                const auto id=bank&63;
+                auto& dest=result.banks[id];
+                if (bank<0x40) {
+                    if (length>64*1024*1024-pcmSize) throw std::runtime_error("PCM banks exceed 64 MiB");
+                    dest.blocks.push_back({uint32_t(dest.bytes.size()),length});
+                    dest.bytes.insert(dest.bytes.end(),bytes.begin()+offset,bytes.begin()+offset+length);
+                    pcmSize+=length;
+                } else if (bank>=0x80 || !unpackPcm(block,dest,pcmTables,pcmSize)) {
+                    ++result.unsupported[cmd]; --result.supported;
+                    break;
+                }
+                event(VgmOp::Bank,id,0,0,uint32_t(dest.bytes.size()),uint32_t(dest.blocks.size()));
                 break;
             }
             case 0xe0: event(VgmOp::Seek,0,0,0,read(4)); break;
@@ -148,63 +198,86 @@ VgmProgram decodeVgm(const VgmBytes& bytes,bool extract) {
         throw std::runtime_error("VGM Mega Drive clock values exceed playback limits");
     if (!result.fmClock && !result.psgClock) throw std::runtime_error("VGM has no supported Mega Drive chip activity");
     if (extract) {
-        // A PCM seek or stream block is often the start of a reusable unsigned PCM phrase.
-        struct Run { unsigned bank; uint32_t start,end,rate; uint8_t pan; };
-        std::vector<Run> runs;
-        std::array<uint8_t,256> banks{};
-        std::array<uint32_t,256> rates{};
-        uint32_t cursor=0,begin=0,t0=0,last=0;
+        struct Source { unsigned bank=0, stride=1, base=0, rate=0; bool target=false; };
+        std::array<Source,256> streams{};
+        VgmBytes run;
+        uint32_t cursor=0,first=0,last=0;
         uint8_t pan=0xc0;
-        bool dac=false,run=false;
-        auto add=[&](unsigned bank,uint32_t from,uint32_t to,uint32_t rate,uint8_t stereo) {
-            if (to>from && to-from>=32 && to-from<=2'000'000 && rate>=1000 && rate<=192000 &&
-                bank<result.banks.size() && to<=result.banks[bank].bytes.size() && runs.size()<4096)
-                runs.push_back({bank,from,to,rate,stereo});
+        bool dac=false;
+        std::size_t used=0;
+        auto add=[&](VgmBytes samples,unsigned rate) {
+            if (samples.size()<32 || rate<1000 || rate>192000 || result.samples.size()>=128 ||
+                samples.size()+used>8*1024*1024) return;
+            if (std::any_of(result.samples.begin(),result.samples.end(),[&](const VgmSample& item) {
+                return item.rate==rate && item.pan==pan && item.bytes==samples;
+            })) return;
+            used+=samples.size();
+            result.samples.push_back({std::move(samples),rate,pan});
         };
         auto close=[&] {
-            if (run && last>t0 && cursor>begin)
-                add(0,begin,cursor,uint32_t(uint64_t(cursor-begin-1)*vgmSampleRate/(last-t0)),pan);
-            run=false;
+            if (run.size()>=32 && last>first) {
+                const auto rate=unsigned(uint64_t(run.size()-1)*vgmSampleRate/(last-first));
+                add(std::move(run),rate);
+            }
+            run.clear();
+        };
+        auto capture=[&](uint8_t sample,uint32_t at) {
+            if (!dac || result.samples.size()>=128) return;
+            if (!run.empty() && (at-last>200 || run.size()>=2'000'000)) close();
+            if (run.empty()) first=at;
+            run.push_back(sample);
+            last=at;
+        };
+        auto streamSample=[&](const Source& source,uint32_t start,uint32_t end,uint64_t count,bool reverse) {
+            if (!dac || !source.target || source.bank>=64 || result.samples.size()>=128) return;
+            const auto& data=result.banks[source.bank].bytes;
+            const auto offset=uint64_t(start)+source.base;
+            end=std::min(end,uint32_t(data.size()));
+            if (offset>=end) return;
+            count=std::min(count,1+(end-offset-1)/source.stride);
+            if (count<32 || count>2'000'000) return;
+            VgmBytes bytes;
+            bytes.reserve(std::size_t(count));
+            for (uint64_t i=0;i<count;++i)
+                bytes.push_back(data[std::size_t(offset+(reverse?count-i-1:i)*source.stride)]);
+            add(std::move(bytes),source.rate);
         };
         for (const auto& e : result.events) switch (e.op) {
             case VgmOp::Fm:
-                if (!e.a && e.b==0x2b) { close(); dac=(e.c&128)!=0; }
-                if (e.a && e.b==0xb6) { close(); pan=e.c&0xc0; }
+                if (!e.a && e.b==0x2b && dac!=bool(e.c&128)) { close(); dac=(e.c&128)!=0; }
+                if (e.a && e.b==0xb6 && pan!=(e.c&0xc0)) { close(); pan=e.c&0xc0; }
+                if (!e.a && e.b==0x2a) capture(e.c,e.sample);
                 break;
             case VgmOp::Seek: close(); cursor=e.x; break;
             case VgmOp::Dac:
-                if (dac && cursor<result.banks[0].bytes.size()) {
-                    if (run && e.sample-last>200) close();
-                    if (!run) { begin=cursor; t0=e.sample; run=true; }
-                    last=e.sample;
-                }
+                if (cursor<result.banks[0].bytes.size()) capture(result.banks[0].bytes[cursor],e.sample);
                 if (cursor!=std::numeric_limits<uint32_t>::max()) ++cursor;
                 break;
-            case VgmOp::Data: banks[e.a]=e.b; break;
-            case VgmOp::Rate: rates[e.a]=e.x; break;
+            case VgmOp::Setup: streams[e.a].target=e.b==2 && e.c==0 && e.x==0x2a; break;
+            case VgmOp::Data:
+                streams[e.a].bank=e.b; streams[e.a].stride=std::max(1u,unsigned(e.c)); streams[e.a].base=e.x;
+                break;
+            case VgmOp::Rate: streams[e.a].rate=e.x; break;
+            case VgmOp::Start: {
+                const auto& source=streams[e.a];
+                const auto mode=e.b&15;
+                if (!mode || e.x==0xffffffff) break;
+                const auto count=mode==1?e.y:mode==2?uint64_t(e.y)*source.rate/1000:
+                    mode==15?e.y/source.stride:0xffffffffull;
+                streamSample(source,e.x,0xffffffff,count,(e.b&16)!=0);
+                break;
+            }
             case VgmOp::Fast: {
-                const auto bank=banks[e.a];
-                if (bank<result.banks.size() && e.x<result.banks[bank].blocks.size()) {
-                    const auto block=result.banks[bank].blocks[e.x];
-                    add(bank,block.offset,block.offset+block.size,rates[e.a],pan);
+                const auto& source=streams[e.a];
+                if (source.bank<64 && e.x<result.banks[source.bank].blocks.size()) {
+                    const auto block=result.banks[source.bank].blocks[e.x];
+                    streamSample(source,block.offset,block.offset+block.size,0xffffffff,(e.b&16)!=0);
                 }
                 break;
             }
             default: break;
         }
         close();
-        std::size_t total=0;
-        for (const auto& r : runs) {
-            const auto& bytesInBank=result.banks[r.bank].bytes;
-            const auto first=bytesInBank.begin()+r.start, lastByte=bytesInBank.begin()+r.end;
-            const auto& samples=result.samples;
-            if (std::any_of(samples.begin(),samples.end(),[&](const VgmSample& s) {
-                return s.rate==r.rate && s.bytes.size()==r.end-r.start && std::equal(first,lastByte,s.bytes.begin());
-            })) continue;
-            total+=r.end-r.start;
-            if (samples.size()>=128 || total>8*1024*1024) break;
-            result.samples.push_back({{first,lastByte},r.rate,r.pan});
-        }
     }
     return result;
 }

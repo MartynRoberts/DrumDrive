@@ -140,7 +140,7 @@ struct App {
     void setNative(std::shared_ptr<VgmProgram> program) {
         const AudioGuard guard(audio);
         vgmAudio.setProgram(program.get());
-        native=std::move(program);
+        native.swap(program);
     }
     bool originalPlaying() {
         const AudioGuard guard(audio);
@@ -188,6 +188,7 @@ struct App {
             std::to_string(analysis.native->supported)+" supported commands, "+
             std::to_string(analysis.ignoredCommands)+" unsupported commands and "+
             std::to_string(analysis.native->samples.size())+" percussion candidates.";
+        if (analysis.clipLimitReached) vgmReport+=" The pad arrangement reached its note limit.";
         return analysis;
     }
     void swapFont(std::unique_ptr<SoundFont> font) {
@@ -300,7 +301,7 @@ struct App {
         return sound;
     }
     void playPreview(int group,bool forceConverted=false) {
-        if (native && !forceConverted && (settings.mode==Mode::OriginalVgm || settings.mode==Mode::VgmSolo)) {
+        if (native && !forceConverted && (settings.mode==Mode::OriginalVgm || settings.mode==Mode::VgmSolo || settings.mode==Mode::VgmAuthentic)) {
             if (group>=0 && group<int(song.size())) {
                 const auto& track=song[group];
                 activeSolo=track.channel+(track.engine==Engine::Psg?6:0);
@@ -323,7 +324,7 @@ struct App {
             if (preset.mute) continue;
             for (const auto& step : track.steps) for (const auto& note : step.notes) {
                 auto sound=tone(preset,note,&track);
-                if (native && note.vgmClip>=0 && !forceConverted) sound.pan=clipPan(note);
+                if (native && note.vgmClip>=0) sound.pan=clipPan(note);
                 preview.push_back({note.start,sound});
             }
         }
@@ -776,7 +777,12 @@ struct App {
                     else ImGui::Text("%.0f Hz",state.hz);
                     ImGui::TextDisabled("%.0f%%",state.level*100);
                     ImGui::TableNextColumn();
-                    if (i<6) ImGui::Text("Alg %u / FB %u",state.algorithm,state.feedback);
+                    if (i<6) {
+                        const auto patch=std::find_if(settings.instruments.begin(),settings.instruments.end(),
+                            [&](const Instrument& item){return item.patch==state.patch;});
+                        if (state.active && patch!=settings.instruments.end()) ImGui::TextUnformatted(patch->name.c_str());
+                        else ImGui::Text("Alg %u / FB %u",state.algorithm,state.feedback);
+                    }
                     ImGui::TextUnformatted(state.pan==0xc0?"L + R":state.pan&128?"L":state.pan&64?"R":"—");
                     ImGui::TableNextColumn();
                     ImGui::SetNextItemWidth(-1); changed|=ImGui::SliderFloat("##gain",&mix.gain[i],0,2,"%.2f");
@@ -869,7 +875,6 @@ struct App {
         const bool nativePreview=originalPlaying();
         if (ImGui::Button(previewIndex<preview.size() || nativePreview?"Stop preview":"Preview arrangement")) {
             if (previewIndex<preview.size() || nativePreview) stop();
-            else if (native && settings.mode==Mode::VgmAuthentic) playOriginal(false,false);
             else playPreview(-1);
         }
         if (native) {
@@ -967,6 +972,13 @@ int main(int argc,char** argv) {
                 if (app.source!=path || app.song.size()!=2 || app.settings.mode!=Mode::OriginalVgm) exitCode=1;
             }
             if (!app.synth.font()) exitCode=1;
+            app.playPreview(-1);
+            if (!app.originalPlaying()) exitCode=1;
+            app.stop();
+            app.settings.mode=Mode::VgmAuthentic;
+            app.action(0,90);
+            if (app.sequencer.position(0,false)!=1) exitCode=1;
+            app.stop();
             app.settings.mode=Mode::Hybrid;
             app.settings.pads[1].engine=Engine::SoundFont;
             app.playPreview(-1);
