@@ -60,7 +60,7 @@ struct RawTrack { std::string name; std::map<int,std::vector<RawNote>> channels;
 bool midiHit(unsigned status, unsigned pitch, unsigned velocity) {
     return status <= 255 && (status & 240) == 144 && pitch < 128 && velocity > 0 && velocity < 128;
 }
-Song readMidi(const std::filesystem::path& file) {
+Song readMidi(const std::filesystem::path& file,MidiTiming* timing) {
     if (std::filesystem::file_size(file) > 64*1024*1024) throw std::runtime_error("MIDI file exceeds 64 MiB");
     std::ifstream stream(file, std::ios::binary);
     if (!stream) throw std::runtime_error("Cannot open MIDI file");
@@ -182,6 +182,12 @@ Song readMidi(const std::filesystem::path& file) {
         }
     }
     if (result.empty()) throw std::runtime_error("MIDI file contains no playable notes");
+    if (timing) {
+        MidiTiming next;
+        next.division=division;
+        for (const auto& [tick,tempo] : timeline) next.tempos.push_back({tick,tempo.time,tempo.secondsPerTick});
+        *timing=std::move(next);
+    }
     return result;
 }
 void Sequencer::reset() { cursors.fill(0); shared = 0; }
@@ -190,7 +196,7 @@ std::size_t Sequencer::position(int pad, bool sync) const { return sync ? shared
 void save(const std::filesystem::path& path, const Settings& settings, const std::string& song, bool profile) {
     std::ofstream out(path);
     out.imbue(std::locale::classic());
-    out << (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION") << (profile ? " 1\n" : " 3\n");
+    out << (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION") << (profile ? " 1\n" : " 4\n");
     for (std::size_t i=0;i<settings.keys.size();++i) out << settings.keys[i] << ' ' << settings.midi[i] << '\n';
     out << settings.repeat << '\n';
     if (!profile) {
@@ -207,6 +213,7 @@ void save(const std::filesystem::path& path, const Settings& settings, const std
         for (float gain : settings.vgmMix.gain) out << gain << ' ' ;
         out << '\n';
         for (const auto& p : settings.pads) out << p.sample << ' ' << p.authenticVelocity << ' ' << p.authenticDuration << '\n';
+        out << settings.vgmBpm << '\n';
     }
     out.close();
     if (!out) throw std::runtime_error("Could not save configuration");
@@ -219,7 +226,7 @@ void load(const std::filesystem::path& path, Settings& settings, std::string& so
     std::string magic;
     int version = 0;
     in >> magic >> version;
-    if ((version != 1 && (profile || (version != 2 && version != 3))) || magic != (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION"))
+    if ((version != 1 && (profile || (version < 2 || version > 4))) || magic != (profile ? "DRUMDRIVE-PROFILE" : "DRUMDRIVE-SESSION"))
         throw std::runtime_error("Unsupported configuration format");
     for (std::size_t i=0;i<next.keys.size();++i) {
         in >> next.keys[i] >> next.midi[i];
@@ -243,6 +250,7 @@ void load(const std::filesystem::path& path, Settings& settings, std::string& so
                 throw std::runtime_error("Invalid pad settings");
         }
         next.mode=Mode::StandardMidi;
+        next.vgmBpm=120;
         next.soundFont.clear();
         next.instruments=defaultInstruments();
         for (auto& pad : next.pads) { pad.engine=Engine::Legacy; pad.instrument=0; pad.fontPreset=-1; }
@@ -252,7 +260,7 @@ void load(const std::filesystem::path& path, Settings& settings, std::string& so
         if (version>=2) {
             int mode=-1;
             in >> mode >> std::quoted(next.soundFont);
-            if (mode<0 || mode>7) throw std::runtime_error("Invalid playback mode");
+            if (mode<0 || mode>int(version>=4?Mode::PlayTogether:Mode::VgmAuthentic)) throw std::runtime_error("Invalid playback mode");
             next.mode=Mode(mode);
             for (auto& pad : next.pads) {
                 int engine=-1;
@@ -280,6 +288,10 @@ void load(const std::filesystem::path& path, Settings& settings, std::string& so
             in >> p.sample >> p.authenticVelocity >> p.authenticDuration;
             if (p.sample < -1 || p.sample>=128) throw std::runtime_error("Invalid sample assignment");
         }
+    }
+    if (!profile && version>=4) {
+        in >> next.vgmBpm;
+        if (next.vgmBpm<40 || next.vgmBpm>240) throw std::runtime_error("Invalid VGM beat tempo");
     }
     if (!in) throw std::runtime_error("Incomplete configuration");
     settings = next;

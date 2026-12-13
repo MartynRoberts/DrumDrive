@@ -1,8 +1,8 @@
-﻿# Keyboard controls
+# Keyboard controls
 
 | Key | Default action |
 | --- | --- |
-| A, S, D, F, J, K, L, semicolon | Pads 1–8 |
+| A, S, D, F, J, K, L, semicolon | Next beat in Play Together, or pads 1–8 in individual-pad modes |
 | R | Reset sequences |
 | Space | Panic |
 | P | Preview arrangement or stop |

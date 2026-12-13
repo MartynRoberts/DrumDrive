@@ -1,4 +1,5 @@
 #pragma once
+#include "beat_transport.hpp"
 #include "instruments.hpp"
 #include "vgm_playback.hpp"
 #include <algorithm>
@@ -15,7 +16,7 @@ struct Note { double start, duration; int pitch, velocity; int program=0, bank=0
 struct Step { double time; std::vector<Note> notes; };
 struct Track { std::string name; int channel; std::vector<Step> steps; Engine engine=Engine::Legacy; int instrument=-1; };
 using Song = std::vector<Track>;
-Song readMidi(const std::filesystem::path& file);
+Song readMidi(const std::filesystem::path& file,MidiTiming* timing=nullptr);
 bool midiHit(unsigned status, unsigned pitch, unsigned velocity);
 int boundAction(const auto& bindings, int code) {
     const auto it=std::find(bindings.begin(),bindings.end(),code);
@@ -37,7 +38,8 @@ struct Settings {
     std::array<int, actionCount> keys{4,22,7,9,13,14,15,51,21,44,19,43,17,16};
     std::array<int, actionCount> midi;
     bool sync = false, repeat = false;
-    Mode mode=Mode::StandardMidi;
+    Mode mode=Mode::PlayTogether;
+    int vgmBpm=120;
     InstrumentBank instruments=defaultInstruments();
     std::string soundFont;
     int selected = 0, columns = 4;
@@ -123,5 +125,7 @@ public:
     void panic();
     void render(float* output, int frames);
     void renderStereo(float* interleaved,int frames);
+    // Audio-thread entry point for notes whose start has already been scheduled.
+    void startTone(const Tone&);
 };
 }

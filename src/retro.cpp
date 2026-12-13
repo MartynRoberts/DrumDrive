@@ -170,6 +170,22 @@ void Synth::play(Tone tone) {
 }
 void Synth::panic() { generation.fetch_add(1,std::memory_order_release); }
 
+void Synth::startTone(const Tone& tone) {
+    if (tone.engine==Engine::SoundFont) {
+        retro->note(tone);
+        return;
+    }
+    const unsigned index=tone.engine==Engine::Ym2612 ? nextFm++%retro->fm.size() :
+        retro->fm.size()+nextVoice++%(voices.size()-retro->fm.size());
+    auto& v=voices[index];
+    v={};
+    v.tone=tone;
+    v.frequency=frequency(tone.pitch,0);
+    v.noise=0x8000;
+    v.active=true;
+    if (tone.engine==Engine::Ym2612) retro->fm[index].attack(tone);
+}
+
 void Synth::render(float* output,int frames) { renderOutput(output,frames,false); }
 void Synth::renderStereo(float* output,int frames) { renderOutput(output,frames,true); }
 void Synth::renderOutput(float* output,int frames,bool stereo) {
@@ -186,20 +202,7 @@ void Synth::renderOutput(float* output,int frames,bool stereo) {
     while (at!=end) {
         const auto request=queue[at++%queue.size()];
         if (request.generation!=current) continue;
-        const auto& tone=request.tone;
-        if (tone.engine==Engine::SoundFont) {
-            retro->note(tone);
-            continue;
-        }
-        const unsigned index=tone.engine==Engine::Ym2612 ? nextFm++%retro->fm.size() :
-            retro->fm.size()+nextVoice++%(voices.size()-retro->fm.size());
-        auto& v=voices[index];
-        v={};
-        v.tone=tone;
-        v.frequency=frequency(tone.pitch,0);
-        v.noise=0x8000;
-        v.active=true;
-        if (tone.engine==Engine::Ym2612) retro->fm[index].attack(tone);
+        startTone(request.tone);
     }
     tail.store(at,std::memory_order_release);
     const auto level=master.load(std::memory_order_relaxed);

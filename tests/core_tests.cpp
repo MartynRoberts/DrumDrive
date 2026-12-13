@@ -17,7 +17,20 @@ int main(int argc,char** argv) {
         ("drumdrive-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     try {
         std::filesystem::create_directory(temp);
-        auto song=readMidi(argv[1]);
+        BeatTransport beats;
+        check(beats.hit(24000) && beats.currentBeat()==1 && beats.frames(30000)==24000,"first together beat");
+        check(beats.hit(48000) && !beats.hit(72000),"one early hit is buffered");
+        beats.advance(24000);
+        check(beats.currentBeat()==2 && beats.position()==24000 && beats.active(),"queued beat follows on the same playhead");
+        beats.advance(24000);
+        beats.advance(999);
+        check(!beats.active() && beats.position()==48000,"waiting freezes the playhead");
+        check(beats.hit(76000) && beats.lastResume()==48000,"next hit resumes without rewinding");
+        MidiTiming timing;
+        auto song=readMidi(argv[1],&timing);
+        check(timing.beatEnd(1)==24000,"MIDI tempo drives the beat grid");
+        timing.tempos.push_back({timing.division,0.5,1.0/timing.division});
+        check(timing.beatEnd(2)==72000,"beat grid follows a MIDI tempo change");
         const auto fixtures=std::filesystem::path(argv[1]).parent_path().parent_path()/"tests"/"fixtures";
         const auto expression=readMidi(fixtures/"expression.mid")[0].steps[0].notes[0];
         check(expression.program==40 && expression.expression.count==2 &&

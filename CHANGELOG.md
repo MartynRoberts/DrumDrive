@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Made Play Together the default. Any assigned pad advances one shared beat across the full arrangement.
+- Added a VGM beat tempo and tap tempo, plus beat-aware playback that preserves native VGM chip state and MIDI note timing.
+- Kept the individual-pad playback modes selectable. Older sessions keep their saved modes and assignments.
+
 ## 0.3.1
 
 - Fixed a Linux link failure in the native YM2612 channel output taps.
